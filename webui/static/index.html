@@ -117,6 +117,11 @@
   .camwrap img, .camwrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; border: 0; border-radius: 0; background: none; }
   .camwrap img { object-fit: fill; }
   .camph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; text-align: center; padding: 16px; }
+  .taskgrid { display: grid; grid-template-columns: 3fr 2fr; gap: 14px; margin-top: 10px; }
+  .steps { font-family: var(--mono); font-size: 12px; max-height: 420px; overflow: auto; margin: 6px 0; padding-left: 28px; }
+  .steps li.cur { color: var(--accent); font-weight: 600; } .steps li.done { color: var(--muted); }
+  .steps .A { color: var(--a); } .steps .B { color: var(--b); }
+  .pass { color: var(--ok); } .fail { color: var(--bad); }
   .campick { font-family: var(--mono); font-size: 12px; margin-top: 8px; min-height: 18px; }
   .custom { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; }
   .custom input { width: 64px; }
@@ -210,6 +215,40 @@
         <li>Do the other arm, then <i>Solve &amp; save</i>. Each click hits the joint's surface, not its axis, so expect ~2–4 cm rms.</li>
       </ol>
       <div class="campick" id="calResult"></div>
+    </div>
+  </section>
+
+  <section class="panel full" id="taskPanel">
+    <h2>Collection task <span class="sub muted">allocate → rehearse in the sandbox simulation → commit to the robots</span></h2>
+    <div class="row">
+      <span class="muted">Pick x y z</span>
+      <input type="number" step="0.01" id="tpx" value="-0.55" style="width:72px"><input type="number" step="0.01" id="tpy" value="0.10" style="width:72px"><input type="number" step="0.01" id="tpz" value="0.04" style="width:72px">
+      <span class="muted">Drop x y z</span>
+      <input type="number" step="0.01" id="tdx" value="0.55" style="width:72px"><input type="number" step="0.01" id="tdy" value="-0.10" style="width:72px"><input type="number" step="0.01" id="tdz" value="0.04" style="width:72px">
+      <button id="tGoal" title="Use the last goal set in the twin as the pick point">Pick = twin goal</button>
+      <span class="muted">speed</span><input type="number" id="tSpeed" value="20" min="5" max="40" style="width:60px"><span class="muted">°/s</span>
+      <button class="btn-primary" id="tPlan">1 · Plan</button>
+    </div>
+    <div class="campick" id="tRule"></div>
+    <table id="tCands"></table>
+    <div class="taskgrid">
+      <div>
+        <div class="row">
+          <b>Sandbox simulation</b><span class="muted">separate from the live twin; the robots do not move</span>
+          <span style="flex:1"></span>
+          <div class="seg" id="sbView"><button data-v="iso" class="sel">Iso</button><button data-v="front">Front</button><button data-v="top">Top</button></div>
+          <span class="muted">×</span><select id="tRate"><option>1</option><option>2</option><option selected>4</option><option>8</option></select>
+          <button class="btn-primary" id="tSim">2 · Simulate</button>
+        </div>
+        <div class="twinwrap" style="aspect-ratio:16/9"><img id="sbImg" alt="sandbox simulation"><div class="twinph" id="sbPh">The sandbox starts when you simulate a plan.</div></div>
+        <div class="campick" id="tSimRes"></div>
+      </div>
+      <div>
+        <div class="row"><b>Steps</b><span style="flex:1"></span>
+          <button class="btn-primary" id="tCommit" disabled>3 · Commit to robots</button><button id="tStop">Stop</button></div>
+        <div class="campick" id="tGate"></div>
+        <ol id="tSteps" class="steps"></ol>
+      </div>
     </div>
   </section>
 
@@ -767,6 +806,53 @@ function renderTwin() {
   $('#twGoal').textContent = g ? `goal [${g.xyz.map(v => v.toFixed(3)).join(', ')}] m → ${g.winner ? 'Arm ' + g.winner : 'no arm'} · ${g.reason}`
     : 'Click in the twin (or type x y z) to ask which arm should take a target.';
 }
+// ---------- collection task ----------
+const sbBase = () => `${location.protocol}//${location.hostname}:${state?.task?.sandbox?.port || 8003}`;
+const vals = ids => ids.map(id => parseFloat($('#' + id).value));
+$('#tPlan').onclick = e => send('task_plan', { pick: vals(['tpx', 'tpy', 'tpz']), drop: vals(['tdx', 'tdy', 'tdz']),
+  speed: parseFloat($('#tSpeed').value) }, e.currentTarget);
+$('#tGoal').onclick = () => { const g = state.goal; if (!g) return toast('Set a goal in the twin first');
+  ['tpx', 'tpy'].forEach((id, i) => $('#' + id).value = g.xyz[i].toFixed(3)); };
+$('#tSim').onclick = e => send('task_simulate', { rate: parseFloat($('#tRate').value) }, e.currentTarget);
+$('#tCommit').onclick = e => { const p = state.task.plan;
+  if (confirm(`Send "${p.chosen}" (${p.steps.length} steps, ~${p.est_s} s) to the real arms?\nKeep the E-stop within reach.`)) send('task_commit', {}, e.currentTarget); };
+$('#tStop').onclick = e => send('task_stop', {}, e.currentTarget);
+seg('#sbView', v => send('sandbox_view', { preset: v }));
+let sbOk = null;
+function renderTask() {
+  const T = state.task; if (!T) return;
+  const up = !!(T.sandbox.up && T.sandbox.ok);
+  if (up !== sbOk) { sbOk = up; $('#sbImg').src = up ? sbBase() + '/stream.mjpg?t=' + Date.now() : ''; $('#sbPh').style.display = up ? 'none' : ''; }
+  const p = T.plan, sim = T.sim, ex = T.exec;
+  $('#tPlan').disabled = T.planning; $('#tPlan').innerHTML = T.planning ? '<span class="spin"></span> Planning…' : '1 · Plan';
+  const key = JSON.stringify([p?.id, p?.ok]);
+  if (renderTask.key !== key) {
+    renderTask.key = key;
+    $('#tRule').innerHTML = p ? `pick: <b>${esc(p.zones.pick)}</b> · drop: <b>${esc(p.zones.drop)}</b> · ${esc(p.rule)}<br>`
+      + (p.ok ? `<span class="pass">→ ${esc(p.chosen)}</span>: ${esc(p.summary)} · est. ${p.est_s} s` : `<span class="fail">${esc(p.summary)}</span>`)
+      + (p.live_start.A && p.live_start.B ? '' : ' <span class="muted">(planned from parked poses: arms not connected)</span>')
+      : 'Enter pick and drop points in the shared world frame and press Plan.';
+    $('#tCands').innerHTML = p && p.candidates.length ? '<tr><th>strategy</th><th>feasible</th><th>est. time</th><th>min link gap</th><th>why not</th></tr>'
+      + p.candidates.map(c => `<tr${c.strategy === p.chosen ? ' style="background:var(--panel2)"' : ''}><td>${esc(c.strategy)}${c.strategy === p.chosen ? ' ✓' : ''}</td>`
+        + `<td class="${c.ok ? 'pass' : 'fail'}">${c.ok ? 'yes' : 'no'}</td><td>${c.est_s ?? '–'} s</td>`
+        + `<td>${c.min_link_gap_m == null ? '–' : (c.min_link_gap_m * 100).toFixed(1) + ' cm'}</td><td>${esc((c.issues || [])[0] || '')}</td></tr>`).join('') : '';
+  }
+  const cur = ex.running ? ex.step : sim?.state === 'running' ? sim.step : null;
+  $('#tSteps').innerHTML = p ? p.steps.map((s, i) => `<li class="${i === cur ? 'cur' : cur != null && i < cur ? 'done' : ''}">`
+    + `<span class="${s.arm}">${s.arm}</span> ${esc(s.label)} <span class="muted">${s.dur_s}s${s.contact ? ' · handover, half speed' : ''}</span></li>`).join('') : '';
+  const r = sim?.result;
+  $('#tSimRes').innerHTML = !sim ? (p?.ok ? 'Not simulated yet.' : '')
+    : sim.state === 'running' ? `<span class="spin"></span> simulating… ${Math.round((sim.progress || 0) * 100)}% · ${esc(sim.label || '')}`
+    : r ? `<b class="${r.passed ? 'pass' : 'fail'}">${r.passed ? 'PASSED' : 'FAILED'}</b> · ${esc(r.reasons.join('; '))}`
+      + (r.min_arm_mesh_gap_m != null ? ` · min arm gap ${(r.min_arm_mesh_gap_m * 100).toFixed(1)} cm · object error ${(r.object_error_m * 1000).toFixed(0)} mm` : '')
+      + (r.collisions?.length ? '<br>' + r.collisions.map(esc).join('<br>') : '') : esc(sim.state);
+  $('#tSim').disabled = !p?.ok || sim?.state === 'running' || ex.running;
+  $('#tCommit').disabled = !T.can_commit;
+  $('#tGate').innerHTML = ex.running ? `<span class="spin"></span> executing step ${ex.step + 1}/${ex.total}: ${esc(ex.label || '')}`
+    : ex.done ? `last run: ${esc(ex.done)}` + (T.commit_blocker && p ? ` · <span class="muted">${esc(T.commit_blocker)}</span>` : '')
+    : T.can_commit ? '<span class="pass">Simulation passed and the arms are at the start pose: ready to commit.</span>'
+    : `<span class="muted">${esc(T.commit_blocker || '')}</span>`;
+}
 const reg_robots = () => Object.values(reg?.registry?.robots || {});
 
 // ---------- calibration controls ----------
@@ -880,6 +966,7 @@ function render() {
   renderWaypoints();
   renderCamera();
   renderTwin();
+  renderTask();
   renderCalib();
   const rec = state.recording; $('#recBtn').classList.toggle('on', rec.active);
   $('#recBtn').textContent = rec.active ? `■ Recording (${rec.rows})` : '● Record';

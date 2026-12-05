@@ -108,23 +108,32 @@ _RNG_SEEDS = [list(v) for v in np.random.default_rng(7).uniform(-1, 1, (8, 6)) *
 EXTRA_SEEDS = [READY, [0, 30, 120, -90, -45, 90], [0, -45, 60, 90, 60, -90], [0, 15, 130, 0, 55, 90]]
 
 
-def _ik_once(pos, direction, seed):
+def _ik_once(pos, direction, seed, iters: int = 150):
+    """Damped least squares with the analytic Jacobian (one FK per iteration)."""
     lim = np.radians(JOINT_LIMITS) - 0.02
     q = np.clip(np.radians(wrap(seed)), -lim, lim)
-    for _ in range(200):
-        T = tool_fk(np.degrees(q))
-        ep = pos - T[:3, 3]
-        eo = np.cross(T[:3, 2], direction)
-        if np.linalg.norm(ep) < 1e-3 and np.linalg.norm(eo) < 0.01 and T[:3, 2] @ direction > 0:
+    J = np.empty((6, 6))
+    best_err, stall = 1e9, 0
+    for _ in range(iters):
+        f = kinematics.frames(list(np.degrees(q)))
+        T = f["tool"]
+        p, z = T[:3, 3], T[:3, 2]
+        ep = pos - p
+        eo = np.cross(z, direction)
+        if np.linalg.norm(ep) < 1e-3 and np.linalg.norm(eo) < 0.01 and z @ direction > 0:
             return np.degrees(q)
-        e = np.concatenate([ep, 0.25 * eo])
-        J = np.empty((6, 6))
         for j in range(6):
-            dq = q.copy()
-            dq[j] += 1e-4
-            Tj = tool_fk(np.degrees(dq))
-            J[:3, j] = (Tj[:3, 3] - T[:3, 3]) / 1e-4
-            J[3:, j] = 0.25 * (np.cross(Tj[:3, 2], direction) - eo) / -1e-4
+            axis, o = f[j + 1][:3, 2], f[j + 1][:3, 3]
+            J[:3, j] = np.cross(axis, p - o)
+            J[3:, j] = -0.25 * np.cross(np.cross(axis, z), direction)
+        e = np.concatenate([ep, 0.25 * eo])
+        err = float(np.linalg.norm(e))
+        if err < best_err - 1e-4:
+            best_err, stall = err, 0
+        else:
+            stall += 1
+            if stall > 20:  # stuck at a joint limit or out of reach from this seed
+                return None
         step = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(6), e)
         n = np.linalg.norm(step)
         if n > 0.2:
@@ -137,16 +146,17 @@ def ik(pos: np.ndarray, direction: np.ndarray, seeds: list) -> np.ndarray | None
     """Local damped-least-squares IK on position + tool z-axis direction, within joint limits.
     Tries several seeds and returns the solution closest to seeds[0] (keeps motions on one IK branch)."""
     ref = wrap(seeds[0])
-    best, best_d = None, 1e9
+    best, best_d, n_found = None, 1e9, 0
     for seed in list(seeds) + EXTRA_SEEDS + _RNG_SEEDS:
         q = _ik_once(pos, direction, seed)
         if q is None:
             continue
+        n_found += 1
         dist = float(np.abs(wrap(q - ref)).max())
         if dist < best_d:
             best, best_d = q, dist
-        if best_d < 25:  # close enough to the previous pose: same branch
-            break
+        if best_d < 25 or n_found >= 3:
+            break  # same branch as the previous pose, or a few alternatives to choose from
     return best
 
 

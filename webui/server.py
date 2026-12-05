@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import calib as calibmod
-from . import kinematics
+from . import kinematics, tasks
 from .arm import Arm
 from .registry import DEFAULT_LIMITS, DEFAULT_POSES, NARP_PY, ROOT, Registry
 
@@ -32,6 +32,8 @@ POLL_HZ = 100
 BROADCAST_HZ = 30
 CAM_PORT = int(os.environ.get("CAM_PORT", "8001"))
 SIM_PORT = int(os.environ.get("SIM_PORT", "8002"))
+SANDBOX_PORT = int(os.environ.get("SANDBOX_PORT", "8003"))
+START_TOL_DEG = 3.0   # arms must still be where the plan started (per joint) to commit it
 MAX_STEP_M = 0.20     # largest single Cartesian step the console accepts
 MAX_STEP_DEG = 45.0   # largest single rotation / joint step
 
@@ -69,6 +71,12 @@ class ServiceProc:
         except Exception:
             return None
 
+    def post(self, path: str, body: dict, timeout: float = 5.0) -> dict:
+        req = urllib.request.Request(self.url(path), data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
@@ -105,6 +113,7 @@ class ServiceProc:
 
 camera = ServiceProc("camera", "narp.camera_server", CAM_PORT, "camera.log")
 twin = ServiceProc("twin", "narp.mujoco_twin", SIM_PORT, "twin.log")
+sandbox = ServiceProc("sandbox", "narp.sandbox_sim", SANDBOX_PORT, "sandbox.log")
 goal: dict | None = None  # last goal sent to the arbiter
 
 # camera <-> arm calibration samples: slot -> [{"cam": xyz, "base": xyz, "uv": [u, v], "t": ...}]
@@ -371,6 +380,171 @@ def goto_waypoint(name: str, speed: float, wait: bool, abort: threading.Event | 
             time.sleep(0.8)
 
 
+# ---------------- collection tasks: allocate -> rehearse in the sandbox -> commit ----------------
+def live_joints(slot: str) -> list[float] | None:
+    a = ARMS[slot]
+    if not a.connected or not a.last_feedback:
+        return None
+    return [j["pos"] for j in a.last_feedback["joints"]]
+
+
+class TaskRunner:
+    """One collection task at a time. A plan can only be sent to the robots after the sandbox simulation passed
+    for that exact plan (same id), and only while both arms are still at the plan's start joints."""
+
+    def __init__(self) -> None:
+        self.plan: dict | None = None
+        self.sim: dict | None = None          # sandbox status for self.plan
+        self.exec = {"running": False, "step": None, "total": 0, "label": None, "done": None}
+        self.abort = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.planning = False
+
+    def make_plan(self, pick, drop, speed: float) -> dict:
+        if self.exec["running"]:
+            raise RuntimeError("a task is executing")
+        start = {s: live_joints(s) for s in ARMS}
+        self.planning = True
+        try:
+            plan = tasks.allocate(pick, drop, {s: base_pose(s) for s in ARMS}, {s: limits(s) for s in ARMS},
+                                  start, speed)
+        finally:
+            self.planning = False
+        plan["live_start"] = {s: start[s] is not None for s in ARMS}
+        self.plan, self.sim = plan, None
+        return plan
+
+    def simulate(self, rate: float) -> None:
+        if not self.plan or not self.plan["ok"]:
+            raise RuntimeError("no feasible plan to simulate")
+        if not sandbox.get("/health"):
+            sandbox.start()
+            for _ in range(60):
+                if (sandbox.get("/health") or {}).get("ok"):
+                    break
+                time.sleep(0.5)
+            else:
+                raise RuntimeError("sandbox simulation did not start (see webui/sandbox.log)")
+        r = sandbox.post("/run", {"plan": self.plan, "rate": rate})
+        if not r.get("ok"):
+            raise RuntimeError(r.get("error", "sandbox refused the plan"))
+        self.sim = {"state": "running", "plan_id": self.plan["id"], "progress": 0.0, "result": None}
+        threading.Thread(target=self._watch_sim, args=(self.plan["id"],), daemon=True).start()
+
+    def _watch_sim(self, plan_id: str) -> None:
+        while True:
+            st = sandbox.get("/status", timeout=1.0)
+            if not self.plan or self.plan["id"] != plan_id:
+                return
+            if st:
+                self.sim = st
+                if st.get("state") in ("done", "error"):
+                    res = st.get("result") or {}
+                    log(f"Sandbox: {self.plan['chosen']} {'PASSED' if res.get('passed') else 'FAILED'} - "
+                        f"{'; '.join(res.get('reasons', []))}", "info" if res.get("passed") else "error")
+                    return
+            time.sleep(0.3)
+
+    def gate(self) -> None:
+        p, sim = self.plan, self.sim
+        if not p or not p["ok"]:
+            raise RuntimeError("no feasible plan")
+        res = (sim or {}).get("result") or {}
+        if not (sim and sim.get("state") == "done" and res.get("passed") and res.get("plan_id") == p["id"]):
+            raise RuntimeError("this plan has not passed the sandbox simulation - simulate it first")
+        if self.exec["running"] or (sequencer.thread and sequencer.thread.is_alive()):
+            raise RuntimeError("another motion is running")
+        for s in ARMS:
+            q = live_joints(s)
+            if q is None:
+                raise RuntimeError(f"{ARMS[s].name} is not connected")
+            if not p["live_start"][s]:
+                raise RuntimeError("plan was made without live joints - re-plan with both arms connected")
+            if max(abs((a - b + 180) % 360 - 180) for a, b in zip(q, p["start"][s])) > START_TOL_DEG:
+                raise RuntimeError(f"{ARMS[s].name} has moved since planning - re-plan and re-simulate")
+            if base_pose(s) != p["base_poses"][s]:
+                raise RuntimeError("base poses changed since planning - re-plan and re-simulate")
+
+    def commit(self) -> None:
+        self.gate()
+        self.abort.clear()
+        self.thread = threading.Thread(target=self._run, args=(self.plan,), daemon=True)
+        self.thread.start()
+
+    def _run(self, plan: dict) -> None:
+        steps = plan["steps"]
+        self.exec = {"running": True, "step": 0, "total": len(steps), "label": None, "done": None,
+                     "plan_id": plan["id"]}
+        log(f"Task committed: {plan['chosen']} ({len(steps)} steps, ~{plan['est_s']} s)")
+        try:
+            for i, st in enumerate(steps):
+                if self.abort.is_set():
+                    raise RuntimeError("stopped")
+                self.exec.update(step=i, label=st["label"])
+                a = ARMS[st["arm"]]
+                if not a.connected:
+                    raise RuntimeError(f"{a.name} disconnected")
+                if st["kind"] == "grip":
+                    a.gripper(st["value"])
+                    if self.abort.wait(st["dur_s"]):
+                        raise RuntimeError("stopped")
+                    continue
+                pending[st["arm"]] = kinematics.frames(st["q"])["tool"][:3, 3].tolist()
+                # handover approach/retreat run slower: the grippers are close by design
+                a.move_joints(st["q"], plan["speed_deg_s"] * (0.5 if st.get("contact") else 1.0))
+                t0 = time.time()
+                while not a.wait_action(0.2):
+                    if self.abort.is_set():
+                        raise RuntimeError("stopped")
+                    if not a.action_running:
+                        break
+                    if time.time() - t0 > st["dur_s"] * 4 + 10:
+                        raise RuntimeError(f"step timed out: {st['label']}")
+                if a.last_feedback and a.last_feedback["faults"]:
+                    raise RuntimeError(f"{a.name} fault during: {st['label']}")
+            self.exec["done"] = "completed"
+            log(f"Task completed: {plan['chosen']}")
+        except Exception as e:
+            self.exec["done"] = f"aborted: {e}"
+            log(f"Task aborted at step {self.exec['step'] + 1}: {e}", "error")
+            for a in ARMS.values():
+                if a.connected:
+                    try:
+                        a.stop()
+                    except Exception:
+                        pass
+        finally:
+            self.exec["running"] = False
+
+    def stop(self) -> None:
+        self.abort.set()
+        if self.sim and self.sim.get("state") == "running":
+            try:
+                sandbox.post("/stop", {})
+            except Exception:
+                pass
+
+    def status(self) -> dict:
+        p = self.plan
+        lite = None
+        if p:
+            lite = {k: p.get(k) for k in ("id", "task", "zones", "rule", "candidates", "chosen", "summary", "est_s",
+                                          "handover_point", "ok", "live_start", "speed_deg_s")}
+            lite["steps"] = [{k: s.get(k) for k in ("kind", "arm", "label", "dur_s", "contact", "min_link_gap_m")}
+                             for s in p["steps"]]
+        sim = self.sim
+        try:
+            self.gate()
+            can_commit, why = True, None
+        except Exception as e:
+            can_commit, why = False, str(e)
+        return {"plan": lite, "planning": self.planning, "sim": sim, "exec": self.exec,
+                "can_commit": can_commit, "commit_blocker": why, "sandbox": sandbox.status()}
+
+
+task_runner = TaskRunner()
+
+
 # ---------------- arm threads ----------------
 def arm_loop(arm_id: str, arm: Arm) -> None:
     period = 1.0 / POLL_HZ
@@ -415,6 +589,7 @@ async def shutdown() -> None:
     recorder.stop()
     camera.stop()
     twin.stop()
+    sandbox.stop()
     for a in ARMS.values():
         try:
             if a.connected:
@@ -447,6 +622,7 @@ def snapshot() -> dict:
         "twin": {**twin.status(), **{k: twin.health.get(k) for k in
                  ("min_arm_gap_m", "pair", "calibrated", "cloud_points", "objects", "options", "console")}},
         "goal": goal,
+        "task": task_runner.status(),
         "calib": {"counts": {k: len(v) for k, v in calib_pairs.items()},
                   "points": {k: [p["uv"] + [p.get("point", "tool")] for p in v] for k, v in calib_pairs.items()},
                   "result": calib_result},
@@ -488,10 +664,12 @@ def handle(cmd: dict) -> str | None:
 
     if c == "stop":
         sequencer.stop()
+        task_runner.stop()
         fan_out(lambda i, a: a.stop(), [i for i in ids if ARMS[i].connected])
         return None
     if c == "estop":
         sequencer.stop()
+        task_runner.stop()
         fan_out(lambda i, a: a.estop(), [i for i in ids if ARMS[i].connected])
         log("EMERGENCY STOP applied", "error")
         return None
@@ -699,6 +877,22 @@ def handle(cmd: dict) -> str | None:
         registry.set_limits(cmd["id"], cmd["limits"])
         bump_registry()
         return f"{cmd['id']} limits updated"
+    if c == "task_plan":
+        pick, drop = [float(v) for v in cmd["pick"]], [float(v) for v in cmd["drop"]]
+        p = task_runner.make_plan(pick, drop, float(cmd.get("speed", 25)))
+        return f"Task plan: {p['chosen'] or 'no safe plan'} - {p['rule']}"
+    if c == "task_simulate":
+        task_runner.simulate(float(cmd.get("rate", 4)))
+        return "Sandbox simulation started"
+    if c == "task_commit":
+        task_runner.commit()
+        return None
+    if c == "task_stop":
+        task_runner.stop()
+        return "Task stopped"
+    if c == "sandbox_view":
+        sandbox.post("/view", {"preset": cmd.get("preset", "iso")})
+        return None
     if c == "registry_to_alloy":
         if not registry.data["robots"] and not registry.data["sensors"]:
             raise RuntimeError("registry is empty — discover and register first")
@@ -710,7 +904,7 @@ def handle(cmd: dict) -> str | None:
     raise ValueError(f"unknown command {c}")
 
 
-QUIET = {"gripper", "stop", "step_pose", "step_joint"}
+QUIET = {"gripper", "stop", "step_pose", "step_joint", "sandbox_view"}
 
 
 @app.websocket("/ws")

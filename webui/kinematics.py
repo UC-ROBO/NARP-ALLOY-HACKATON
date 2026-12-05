@@ -46,15 +46,26 @@ def _Rz(q: float) -> np.ndarray:
     return T
 
 
+_CHAIN_T = None
+_TOOL_T = None
+
+
 def frames(q_deg: list[float]) -> dict:
     """Base-frame transforms: {1..6: joint frame (at its axis), 'tool': tool frame}."""
+    global _CHAIN_T, _TOOL_T
+    if _CHAIN_T is None:  # constant joint-origin transforms, built once
+        _CHAIN_T = [_T(xyz, rpy) for xyz, rpy in CHAIN]
+        _TOOL_T = _T(*TOOL)
     out = {}
     T = np.eye(4)
-    for i, ((xyz, rpy), q) in enumerate(zip(CHAIN, q_deg), start=1):
-        T = T @ _T(xyz, rpy)
-        out[i] = T.copy()          # origin of joint i (on its rotation axis)
-        T = T @ _Rz(math.radians(q))
-    out["tool"] = T @ _T(*TOOL)
+    Rz = np.eye(4)
+    for i, (C, q) in enumerate(zip(_CHAIN_T, q_deg), start=1):
+        T = T @ C
+        out[i] = T                 # origin of joint i (on its rotation axis)
+        c, sn = math.cos(math.radians(q)), math.sin(math.radians(q))
+        Rz[0, 0], Rz[0, 1], Rz[1, 0], Rz[1, 1] = c, -sn, sn, c
+        T = T @ Rz
+    out["tool"] = T @ _TOOL_T
     return out
 
 

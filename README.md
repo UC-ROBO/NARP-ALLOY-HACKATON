@@ -173,6 +173,46 @@ print(plan["ok"], plan["issues"], plan["min_arm_gap_m"])
 
 Before the last keyframe/IK revision, `mirror_wave`, `handover` and `alternate_reach` validated at d = 1.0 m. Close separations (≤ 0.8 m) mostly failed: no IK solution, or arms swinging into each other. The current revision (more IK seeds, 45°/down fallbacks) **has not been re-validated yet**. The planner refuses unsafe plans rather than running them.
 
+## Collection tasks: allocate, rehearse, commit
+
+The **Collection task** panel moves an object from a pick point P to a drop point D. Whichever arm can do the task best does it, or both arms do it together.
+
+**1 · Plan** (`webui/tasks.py`):
+- **Reachability.** Each point is classed as *A only*, *B only*, *overlap* or *neither*. The check uses real IK for a top-down grasp (exact Gen3 lite kinematics, joint limits) plus the registry reach envelope.
+- **Rules:**
+
+  | Pick / drop | Result |
+  |---|---|
+  | Only Arm A reaches them | Arm A |
+  | Only Arm B reaches them | Arm B |
+  | Different exclusive zones (cross-zone) | Handover: the holder picks, positions and holds the object at a boundary point both arms reach; the other arm grasps it, the holder releases and parks, the receiver places it |
+  | Both in the shared zone | Every feasible strategy (solo A, solo B, A→B, B→A) is costed by estimated execution time from the arms' current joints; the fastest wins |
+  | Either outside both arms' reach | Refused |
+
+- **Mutual exclusion.** Exactly one arm moves at a time, and the idle arm parks out of the shared zone first.
+- **Collision checks.** Every move is checked as a swept path: link capsules of the moving arm against the stationary one, plus table clearance. Handover approach and retreat are the only steps where the grippers may be close; they run at half speed.
+- **Assumption for handovers.** The receiver grips the object 10 cm from where the holder grips it, so a handover needs an object at least about 14 cm long, such as a bottle.
+
+**2 · Simulate** (`narp/sandbox_sim.py`, port 8003, started on demand):
+- A separate MuJoCo scene, not the live twin. It never follows or moves the robots.
+- It replays the plan step by step from the plan's start joints, carrying a simulated object.
+- It checks, independently of the planner's capsule model:
+  - arm-to-arm **mesh** contact at every frame
+  - arm-to-table contact
+  - that every grasp finds the object and the handover passes it
+  - that the object ends within 3 cm of D
+- Tested: solo and handover plans pass with the object placed within 1 mm. A deliberately broken plan (Arm B left in the shared zone) was caught: 41 contacts, Arm A's gripper against Arm B's forearm.
+
+**3 · Commit.** The console sends a plan to the arms only if all of these hold:
+- the sandbox passed *that exact plan* (matching plan id)
+- both arms are connected and still within 3° of the plan's start joints
+- the base poses haven't changed
+- no other motion is running
+
+Otherwise it says what to redo. **Stop** and **E-stop** abort a running task and stop both arms.
+
+If an arm is offline, the plan assumes it starts parked. You can simulate such a plan, but you can't commit it.
+
 ## Performance notes
 
 - **Camera service: about 380% → about 75% CPU.** OpenBLAS and OpenCV were spinning one worker per core. Thread counts are now capped, the queue is drained to the newest frame (no lag), and the depth preset is `FAST_DENSITY`. That preset is denser on low-texture wood and leaves room on the camera for YOLO. A host-side median filter removes streaks.
@@ -191,7 +231,9 @@ Before the last keyframe/IK revision, `mirror_wave`, `handover` and `alternate_r
 | `webui/registry.py` | Discovery, registry entries, default poses and limits |
 | `webui/calib.py` | Click calibration (Kabsch) and world-frame construction |
 | `webui/autocal.py` | Automatic depth-model calibration |
-| `webui/demos.py` | Collision-checked bimanual demo planner |
+| `webui/demos.py` | Collision-checked bimanual demo planner; shared IK |
+| `webui/tasks.py` | Collection-task allocator (zones, solo/handover strategies, cost, collision checks) |
+| `narp/sandbox_sim.py` | Sandbox MuJoCo rehearsal of a plan before it is committed |
 | `webui/static/index.html` | The console UI |
 | `narp/mujoco_twin.py` | MuJoCo twin service: scene, live state, overlays, arm mesh gap, views, picking |
 | `kortex_description/` | Gen3 lite + 2-finger gripper URDF and meshes (Kinova ros2_kortex, via the team fork) |
