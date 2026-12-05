@@ -16,12 +16,36 @@ from kortex_api.TCPTransport import TCPTransport
 from kortex_api.UDPTransport import UDPTransport
 from kortex_api.autogen.client_stubs.BaseClientRpc import BaseClient
 from kortex_api.autogen.client_stubs.BaseCyclicClientRpc import BaseCyclicClient
-from kortex_api.autogen.messages import Base_pb2, Session_pb2
+from kortex_api.autogen.client_stubs.DeviceConfigClientRpc import DeviceConfigClient
+from kortex_api.Exceptions.KServerException import KServerException
+from kortex_api.autogen.messages import Base_pb2, Errors_pb2, Session_pb2
 
 JOG_WATCHDOG_S = 0.35  # stop a jog if the UI stops refreshing it
 MAX_JOINT_SPEED = 40.0  # deg/s cap for any joint motion we command
 MAX_LIN_SPEED = 0.15  # m/s cap for Cartesian jog
 MAX_ANG_SPEED = 30.0  # deg/s cap for Cartesian rotation jog
+
+
+CMD_TIMEOUT_S = 10.0   # Kortex default RPC timeout (its TimeoutError carries no message)
+
+
+class ArmCommandError(RuntimeError):
+    """A command the arm refused or never answered, with a readable reason."""
+
+
+def explain(name: str, what: str, e: Exception) -> str:
+    if isinstance(e, KServerException):
+        sub = Errors_pb2.SubErrorCodes.Name(e.get_error_sub_code()) if e.get_error_sub_code() in \
+            Errors_pb2.SubErrorCodes.values() else str(e.get_error_sub_code())
+        if e.get_error_sub_code() == Errors_pb2.SESSION_NOT_IN_CONTROL:
+            return (f"{name} refused {what}: another client has control of the arm (the Kinova Web App or the "
+                    f"gamepad). Close the Web App / release the gamepad, then retry.")
+        detail = (getattr(e, "description", "") or "").strip()
+        return f"{name} refused {what}: {sub}" + (f" ({detail})" if detail else "")
+    if isinstance(e, TimeoutError):
+        return (f"{name} did not answer {what} within {CMD_TIMEOUT_S:.0f} s: the command link is busy or stalled "
+                f"(feedback may still stream). Check the USB link / power, or reconnect the arm.")
+    return f"{name}: {what} failed: {type(e).__name__}: {e}".rstrip(": ")
 
 
 def _clamp(v: float, lim: float) -> float:
@@ -68,6 +92,8 @@ class Arm:
     last_feedback: dict = field(default_factory=dict)
     n_joints: int = 0
     action_running: bool = False
+    serial: str | None = None   # which physical arm actually answered at this IP
+    verified: bool = False      # serial checked against the registry by the server
 
     def __post_init__(self) -> None:
         self._lock = threading.RLock()
@@ -112,6 +138,13 @@ class Arm:
                 self._on_action, Base_pb2.NotificationOptions()
             )
             self.n_joints = self.base.GetActuatorCount().count
+            self.serial = None
+            for _ in range(3):
+                try:
+                    self.serial = DeviceConfigClient(tcp_router).GetSerialNumber().serial_number
+                    break
+                except Exception:
+                    time.sleep(0.3)
             self.connected, self.error = True, None
 
     def close(self) -> None:
@@ -136,6 +169,7 @@ class Arm:
             self._tcp = self._udp = None
             self._notif_handle = None
             self.connected = False
+            self.verified = False
 
     def _on_router_error(self, e) -> None:
         self.error = f"router: {e}"
@@ -186,41 +220,88 @@ class Arm:
             self.stop()
         return self.last_feedback
 
+    # ---------- control ownership ----------
+    def reclaim_control(self) -> None:
+        """Ask for control again after another client (Web App, gamepad) took it: re-assert single-level
+        servoing on our session; if that is refused, open fresh sessions."""
+        with self._lock:
+            try:
+                self.base.SetServoingMode(Base_pb2.ServoingModeInformation(servoing_mode=Base_pb2.SINGLE_LEVEL_SERVOING))
+                return
+            except Exception:
+                pass
+            self.connect()
+
+    def _cmd(self, what: str, fn):
+        """Run fn() (which must use self.base at call time) under the lock. On SESSION_NOT_IN_CONTROL, reclaim
+        control and retry once; turn every failure into an ArmCommandError with a readable message."""
+        for attempt in (0, 1):
+            try:
+                with self._lock:
+                    return fn()
+            except KServerException as e:
+                if e.get_error_sub_code() == Errors_pb2.SESSION_NOT_IN_CONTROL and attempt == 0:
+                    try:
+                        self.reclaim_control()
+                    except Exception as e2:
+                        raise ArmCommandError(explain(self.name, what, e2)) from e2
+                    continue
+                raise ArmCommandError(explain(self.name, what, e)) from e
+            except ArmCommandError:
+                raise
+            except Exception as e:
+                raise ArmCommandError(explain(self.name, what, e)) from e
+
+    def check_control(self) -> None:
+        """No-motion probe: command the gripper to where it already is. Raises ArmCommandError if the arm
+        refuses (another client in control) or does not answer."""
+        g = (self.last_feedback or {}).get("gripper")
+        if g is None:
+            raise ArmCommandError(f"{self.name}: no gripper feedback yet")
+        self.gripper(g / 100.0)
+
     # ---------- commands ----------
     def stop(self) -> None:
-        with self._lock:
-            self._jog_deadline = 0.0
-            self.base.Stop()
+        self._jog_deadline = 0.0
+        self._cmd("stop", lambda: self.base.Stop())
 
     def estop(self) -> None:
-        with self._lock:
-            self._jog_deadline = 0.0
+        self._jog_deadline = 0.0
+        with self._lock:  # never retried or reclaimed: an E-stop must go out immediately
             self.base.ApplyEmergencyStop()
 
     def clear_faults(self) -> None:
-        with self._lock:
-            self.base.ClearFaults()
+        self._cmd("clear faults", lambda: self.base.ClearFaults())
 
     def _execute(self, action: Base_pb2.Action) -> None:
         self._jog_deadline = 0.0
         self._action_done.clear()
         self.action_running = True
-        self.base.ExecuteAction(action)
+        try:
+            self._cmd(f"the move '{action.name}'", lambda: self.base.ExecuteAction(action))
+        except Exception:
+            self.action_running = False   # the move never started
+            self._action_ok = False
+            self._action_done.set()
+            raise
 
     def wait_action(self, timeout: float = 60.0) -> bool:
         done = self._action_done.wait(timeout)
         return done and self._action_ok
 
     def home(self) -> None:
-        with self._lock:
-            req = Base_pb2.RequestedActionType(action_type=Base_pb2.REACH_JOINT_ANGLES)
-            for a in self.base.ReadAllActions(req).action_list:
-                if a.name == "Home":
-                    self._action_done.clear()
-                    self.action_running = True
-                    self.base.ExecuteActionFromReference(a.handle)
-                    return
+        req = Base_pb2.RequestedActionType(action_type=Base_pb2.REACH_JOINT_ANGLES)
+        acts = self._cmd("reading actions", lambda: self.base.ReadAllActions(req)).action_list
+        h = next((a for a in acts if a.name == "Home"), None)
+        if h is None:
             raise RuntimeError("No 'Home' action on arm")
+        self._action_done.clear()
+        self.action_running = True
+        try:
+            self._cmd("Home", lambda: self.base.ExecuteActionFromReference(h.handle))
+        except Exception:
+            self.action_running = False
+            raise
 
     def move_joints(self, angles: list[float], speed: float = 20.0) -> None:
         if len(angles) != self.n_joints:
@@ -256,26 +337,23 @@ class Arm:
         t = cmd.twist
         t.linear_x, t.linear_y, t.linear_z = (_clamp(v, MAX_LIN_SPEED) for v in lin)
         t.angular_x, t.angular_y, t.angular_z = (_clamp(v, MAX_ANG_SPEED) for v in ang)
-        with self._lock:
-            self.base.SendTwistCommand(cmd)
-            self._jog_deadline = time.monotonic() + JOG_WATCHDOG_S
+        self._cmd("a jog", lambda: self.base.SendTwistCommand(cmd))
+        self._jog_deadline = time.monotonic() + JOG_WATCHDOG_S
 
     def jog_joint(self, joint: int, speed: float) -> None:
         js = Base_pb2.JointSpeeds()
         for i in range(self.n_joints):
             s = js.joint_speeds.add()
             s.joint_identifier, s.value, s.duration = i, (_clamp(speed, MAX_JOINT_SPEED) if i == joint else 0.0), 0
-        with self._lock:
-            self.base.SendJointSpeedsCommand(js)
-            self._jog_deadline = time.monotonic() + JOG_WATCHDOG_S
+        self._cmd("a joint jog", lambda: self.base.SendJointSpeedsCommand(js))
+        self._jog_deadline = time.monotonic() + JOG_WATCHDOG_S
 
     def gripper(self, position: float) -> None:
         """position: 0 = open, 1 = closed."""
         cmd = Base_pb2.GripperCommand(mode=Base_pb2.GRIPPER_POSITION)
         f = cmd.gripper.finger.add()
         f.finger_identifier, f.value = 1, max(0.0, min(1.0, float(position)))
-        with self._lock:
-            self.base.SendGripperCommand(cmd)
+        self._cmd("a gripper command", lambda: self.base.SendGripperCommand(cmd))
 
     # ---------- kinematics (computed on the arm controller) ----------
     def fk(self, angles: list[float]) -> list[float]:

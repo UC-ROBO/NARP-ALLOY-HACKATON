@@ -215,6 +215,13 @@ Otherwise it says what to redo. **Stop** and **E-stop** abort a running task and
 
 If an arm is offline, the plan assumes it starts parked. You can simulate such a plan, but you can't commit it.
 
+## Troubleshooting: commands refused or timing out
+
+- **After replugging or power-cycling an arm, re-run `sudo scripts/kinova_usb_alias.sh up`.** Otherwise the alias can keep pointing `192.168.1.11` at the *same* arm as `192.168.1.10`. Then both console slots drive one robot: one gets `SESSION_NOT_IN_CONTROL`, the other times out. Both arms' USB links must have an IPv4 address first (`ip -br addr`); bring a link up with `nmcli device connect <if>` or by replugging.
+- **The console checks identity.** On connect it reads each arm's serial number. It refuses a slot whose arm isn't the one registered for that slot, or that is the same physical arm as the other slot, and shows why in the arm panel and the event log.
+- **Control.** Only one client can control an arm. If the Kinova Web App or the gamepad takes control, the console asks for it back once (it re-asserts servoing, then reconnects if needed). If that fails it says so: close the Web App or release the gamepad.
+- **Commit preflight.** Before any motion, *Commit to robots* sends both grippers a command to the position they're already at. If either arm refuses or doesn't answer, nothing moves.
+
 ## Performance notes
 
 - **Camera service: about 380% → about 75% CPU.** OpenBLAS and OpenCV were spinning one worker per core. Thread counts are now capped, the queue is drained to the newest frame (no lag), and the depth preset is `FAST_DENSITY`. That preset is denser on low-texture wood and leaves room on the camera for YOLO. A host-side median filter removes streaks.

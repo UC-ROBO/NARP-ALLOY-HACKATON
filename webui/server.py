@@ -301,7 +301,7 @@ def fan_out(fn, ids) -> None:
             try:
                 fn(i, a)
             except Exception as e:
-                errs.append(f"{a.name}: {e}")
+                errs.append(str(e) if str(e).startswith(a.name) else f"{a.name}: {e}")
         t = threading.Thread(target=work)
         t.start()
         threads.append(t)
@@ -472,6 +472,8 @@ class TaskRunner:
             q = live_joints(s)
             if q is None:
                 raise RuntimeError(f"{ARMS[s].name} is not connected")
+            if not ARMS[s].verified:
+                raise RuntimeError(f"{ARMS[s].name}'s identity (serial) is not verified")
             if not p["live_start"][s]:
                 raise RuntimeError("plan was made without live joints - re-plan with both arms connected")
             if max(abs((a - b + 180) % 360 - 180) for a, b in zip(q, p["start"][s])) > START_TOL_DEG:
@@ -481,6 +483,16 @@ class TaskRunner:
 
     def commit(self) -> None:
         self.gate()
+        # preflight: both arms must accept commands (we have control, link answers) BEFORE any motion starts,
+        # so a handover can't begin with one arm and fail with the other
+        errs = []
+        for s in ARMS:
+            try:
+                ARMS[s].check_control()
+            except Exception as e:
+                errs.append(str(e))
+        if errs:
+            raise RuntimeError("not committed, nothing moved - " + " | ".join(errs))
         self.abort.clear()
         self.thread = threading.Thread(target=self._run, args=(self.plan,), daemon=True)
         self.thread.start()
@@ -519,8 +531,9 @@ class TaskRunner:
             self.exec["done"] = "completed"
             log(f"Task completed: {plan['chosen']}")
         except Exception as e:
-            self.exec["done"] = f"aborted: {e}"
-            log(f"Task aborted at step {self.exec['step'] + 1}: {e}", "error")
+            why = str(e).strip() or type(e).__name__
+            self.exec["done"] = f"aborted at step {self.exec['step'] + 1} ({self.exec.get('label')}): {why}"
+            log(f"Task aborted at step {self.exec['step'] + 1} ({self.exec.get('label')}): {why}", "error")
             for a in ARMS.values():
                 if a.connected:
                     try:
@@ -560,13 +573,41 @@ task_runner = TaskRunner()
 
 
 # ---------------- arm threads ----------------
+def identity_problem(arm_id: str, arm: Arm) -> str | None:
+    """The micro-USB alias can silently point both slots at the same physical arm (e.g. after a replug).
+    Refuse a slot whose arm is not the one registered for it, or is the same arm as the other slot."""
+    reg = next((r for r in registry.data["robots"].values() if r.get("slot") == arm_id), None)
+    want = ((reg or {}).get("identity") or {}).get("serial")
+    if not arm.serial:
+        return (f"could not read the serial number at {arm.ip}, so can't confirm it is {want} (slot {arm_id})"
+                if want else None)
+    if want and arm.serial != want:
+        return (f"{arm.ip} answered as arm {arm.serial}, but slot {arm_id} is registered to {want}. The USB links "
+                f"or the alias are crossed or stale (after a replug run: sudo scripts/kinova_usb_alias.sh up).")
+    for oid, other in ARMS.items():
+        if oid != arm_id and other.connected and other.verified and other.serial == arm.serial:
+            return (f"{arm.ip} and {other.ip} are the same physical arm ({arm.serial}). The alias is stale: re-run "
+                    f"sudo scripts/kinova_usb_alias.sh up after both arms' USB links are up.")
+    return None
+
+
 def arm_loop(arm_id: str, arm: Arm) -> None:
     period = 1.0 / POLL_HZ
+    last_bad = None
     while not stop_threads.is_set():
         if not arm.connected:
             try:
                 arm.connect()
-                log(f"{arm.name} connected at {arm.ip} ({arm.n_joints} joints)")
+                bad = identity_problem(arm_id, arm)
+                if bad:
+                    arm.close()
+                    if last_bad != bad:
+                        log(f"{arm.name} NOT connected: {bad}", "error")
+                    arm.error = last_bad = bad
+                    stop_threads.wait(5.0)
+                    continue
+                arm.verified, last_bad = True, None
+                log(f"{arm.name} connected at {arm.ip} ({arm.n_joints} joints, serial {arm.serial})")
             except Exception as e:
                 arm.error = f"connect failed: {e}"
                 arm.close()
