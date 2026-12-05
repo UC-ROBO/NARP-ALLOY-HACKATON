@@ -211,6 +211,8 @@ The **Collection task** panel moves an object from a pick point P to a drop poin
 
 Otherwise it says what to redo. **Stop** and **E-stop** abort a running task and stop both arms.
 
+**🎲 Random task** is for demos. Choose a scenario (*Arm A only*, *Arm B only*, *cross-zone handover*, *shared zone* or *any*). It samples pick and drop points on the table that fit the scenario, keeps only ones whose plan is safe and whose zones match, fills in the fields, and runs the sandbox straight away. Top-down grasps at table height reach 0.52 m from the base (measured), so a *shared zone* exists only when the bases are less than about 1.04 m apart; otherwise the button explains why.
+
 If an arm is offline, the plan assumes it starts parked. You can simulate such a plan, but you can't commit it.
 
 ## Performance notes

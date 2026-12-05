@@ -38,7 +38,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
-from .mujoco_twin import JOINTS, PRESETS, build_model, yaw_quat
+from .mujoco_twin import ARM_RGBA, JOINTS, PRESETS, build_model, yaw_quat
 
 W, H = 960, 540
 OBJ_HALF = [0.02, 0.02, 0.04]   # simulated object: 4 x 4 x 8 cm block
@@ -81,7 +81,7 @@ class Sandbox:
         for s in ("A", "B"):
             for g in range(m.ngeom):
                 if m.geom_bodyid[g] == self.base[s]:
-                    m.geom_rgba[g] = [0.29, 0.64, 1.0, 1] if s == "A" else [0.94, 0.65, 0.25, 1]
+                    m.geom_rgba[g] = ARM_RGBA[s]
         self.cam = mujoco.MjvCamera()
         self.set_preset("iso")
         self.renderer = None

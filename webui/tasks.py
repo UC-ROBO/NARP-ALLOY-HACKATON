@@ -327,3 +327,61 @@ def allocate(pick, drop, base_poses, limits, start, speed=25.0) -> dict:
     plan["id"] = hashlib.sha1(json.dumps([plan["task"], plan["start"], plan["base_poses"], plan["steps"]],
                                          sort_keys=True).encode()).hexdigest()[:10]
     return plan
+
+
+# ---------- random permissible tasks (for showcasing the allocator and the sandbox) ----------
+KINDS = ("A only", "B only", "cross", "shared")
+OBJ_Z = 0.04       # object centre height above the table (matches the sandbox's 8 cm block)
+# measured: a top-down grasp at table height reaches 0.52 m horizontally from the base (0.54 m fails)
+TOPDOWN_REACH = 0.52
+SURE_MIN, SURE_MAX = 0.22, 0.48   # horizontal distance from a base that is reliably reachable top-down
+OUT_OF_REACH = 0.58               # horizontal distance from a base that is certainly beyond a top-down grasp
+
+
+def _sample_point(rng, P: Planner, want: str, rmax: float = SURE_MAX) -> np.ndarray | None:
+    """Rejection-sample a table point whose zone is `want` ("A", "B" or "AB") with safety margins."""
+    pA, pB = np.array(P.poses["A"][:3], float), np.array(P.poses["B"][:3], float)
+    lat = np.cross([0, 0, 1.0], P.e)
+    for _ in range(4000):
+        p = P.mid + P.e * rng.uniform(-P.sep / 2 - 0.6, P.sep / 2 + 0.6) + lat * rng.uniform(-0.45, 0.45)
+        p[2] = P.table_z + OBJ_Z
+        dA, dB = np.linalg.norm((p - pA)[:2]), np.linalg.norm((p - pB)[:2])
+        inA, inB = SURE_MIN <= dA <= rmax, SURE_MIN <= dB <= rmax
+        if want == "A" and inA and dB > OUT_OF_REACH or want == "B" and inB and dA > OUT_OF_REACH \
+                or want == "AB" and inA and inB:
+            return p
+    return None
+
+
+def random_task(base_poses, limits, start, kind: str = "any", speed: float = 25.0, seed=None,
+                attempts: int = 5) -> dict:
+    """Random pick/drop pair of the requested kind whose plan is feasible; returns the plan (with plan['random'])."""
+    rng = np.random.default_rng(seed)
+    P = Planner(base_poses, limits, {"A": None, "B": None}, speed)
+    kinds = [k for k in KINDS if k == kind] if kind != "any" else list(rng.permutation(KINDS))
+    if not kinds:
+        raise ValueError(f"unknown kind {kind!r}; use one of {', '.join(KINDS)} or any")
+    tried = []
+    for k in kinds:
+        zones = {"A only": ("A", "A"), "B only": ("B", "B"), "shared": ("AB", "AB"),
+                 "cross": ("A", "B") if rng.random() < 0.5 else ("B", "A")}[k]
+        want_zone = {"A": "A only", "B": "B only", "AB": "overlap"}
+        for n in range(attempts):
+            # widen the "reliably reachable" ring on later attempts (needed for the shared zone at wide separations);
+            # the real IK in allocate() decides
+            rmax = min(TOPDOWN_REACH, SURE_MAX + 0.01 * n)
+            pick, drop = _sample_point(rng, P, zones[0], rmax), _sample_point(rng, P, zones[1], rmax)
+            if pick is None or drop is None:
+                why = (f"the arms share no table area {P.sep:.2f} m apart (top-down reach {TOPDOWN_REACH} m, "
+                       f"so bases must be < {2 * TOPDOWN_REACH:.2f} m apart)" if k == "shared"
+                       else f"impossible at this base separation ({P.sep:.2f} m)")
+                tried.append(f"{k}: {why}")
+                break
+            if np.linalg.norm(pick - drop) < 0.15:
+                continue
+            plan = allocate(np.round(pick, 3), np.round(drop, 3), base_poses, limits, start, speed)
+            if plan["ok"] and (plan["zones"]["pick"], plan["zones"]["drop"]) == (want_zone[zones[0]], want_zone[zones[1]]):
+                plan["random"] = k
+                return plan
+            tried.append(f"{k}: {plan['summary'][:80]}")
+    raise RuntimeError("no permissible random task found - " + "; ".join(tried[-3:]))

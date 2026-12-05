@@ -414,6 +414,20 @@ class TaskRunner:
         self.plan, self.sim = plan, None
         return plan
 
+    def make_random(self, kind: str, speed: float) -> dict:
+        if self.exec["running"]:
+            raise RuntimeError("a task is executing")
+        start = {s: live_joints(s) for s in ARMS}
+        self.planning = True
+        try:
+            plan = tasks.random_task({s: base_pose(s) for s in ARMS}, {s: limits(s) for s in ARMS}, start,
+                                     kind, speed)
+        finally:
+            self.planning = False
+        plan["live_start"] = {s: start[s] is not None for s in ARMS}
+        self.plan, self.sim = plan, None
+        return plan
+
     def simulate(self, rate: float) -> None:
         if not self.plan or not self.plan["ok"]:
             raise RuntimeError("no feasible plan to simulate")
@@ -528,7 +542,7 @@ class TaskRunner:
         p = self.plan
         lite = None
         if p:
-            lite = {k: p.get(k) for k in ("id", "task", "zones", "rule", "candidates", "chosen", "summary", "est_s",
+            lite = {k: p.get(k) for k in ("id", "task", "zones", "rule", "candidates", "chosen", "summary", "est_s", "random",
                                           "handover_point", "ok", "live_start", "speed_deg_s")}
             lite["steps"] = [{k: s.get(k) for k in ("kind", "arm", "label", "dur_s", "contact", "min_link_gap_m")}
                              for s in p["steps"]]
@@ -881,6 +895,11 @@ def handle(cmd: dict) -> str | None:
         pick, drop = [float(v) for v in cmd["pick"]], [float(v) for v in cmd["drop"]]
         p = task_runner.make_plan(pick, drop, float(cmd.get("speed", 25)))
         return f"Task plan: {p['chosen'] or 'no safe plan'} - {p['rule']}"
+    if c == "task_random":
+        p = task_runner.make_random(cmd.get("kind", "any"), float(cmd.get("speed", 25)))
+        if cmd.get("simulate", True) and task_runner.sim is None:
+            task_runner.simulate(float(cmd.get("rate", 4)))
+        return f"Random {p['random']} task: {p['chosen']} - pick {p['task']['pick']} drop {p['task']['drop']}"
     if c == "task_simulate":
         task_runner.simulate(float(cmd.get("rate", 4)))
         return "Sandbox simulation started"

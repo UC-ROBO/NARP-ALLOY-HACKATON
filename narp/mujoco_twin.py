@@ -49,8 +49,8 @@ CONSOLE_WS = os.environ.get("NARP_CONSOLE_WS", "ws://127.0.0.1:8000/ws")
 CAM_HTTP = os.environ.get("NARP_CAM_HTTP", "http://127.0.0.1:8001")
 W, H = 960, 540
 JOINTS = [f"joint_{i}" for i in range(1, 7)]
-ARM_RGBA = {"A": [0.29, 0.64, 1.0, 1.0], "B": [0.94, 0.65, 0.25, 1.0]}
-VERDICT_RGBA = {"A": [0.29, 0.64, 1.0, 0.9], "B": [0.94, 0.65, 0.25, 0.9], None: [0.95, 0.3, 0.3, 0.9]}
+ARM_RGBA = {"A": [0.55, 0.32, 0.82, 1.0], "B": [0.96, 0.49, 0.13, 1.0]}   # UI palette: purple A, orange B
+VERDICT_RGBA = {"A": [0.55, 0.32, 0.82, 0.9], "B": [0.96, 0.49, 0.13, 0.9], None: [0.84, 0.16, 0.16, 0.9]}
 N_OBJ = 10
 PRESETS = {  # azimuth (direction the view looks, deg), elevation, distance, lookat. x (A -> B) runs left to right.
     "iso": (60.0, -28.0, 2.2, [0.0, 0.0, 0.25]),
