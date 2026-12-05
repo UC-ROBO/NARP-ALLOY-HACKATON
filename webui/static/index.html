@@ -204,7 +204,7 @@
   <div class="bar">
     <span class="brand">UC ROBO / NARP</span>
     <nav class="navlinks">
-      <a href="#regPanel">Register</a><a href="#twinPanel">Twin</a><a href="#taskPanel">Tasks</a>
+      <a href="#regPanel">Register</a><a href="#twinPanel">Twin</a><a href="#taskPanel">Tasks</a><a href="#campPanel">Campaign</a>
       <a href="#coordPanel">Coordinate</a><a href="#camPanel">Camera</a><a href="#logPanel">Events</a>
     </nav>
     <span class="spacer"></span>
@@ -228,7 +228,7 @@
 </div>
 <nav class="techstrip">
   <a href="#regPanel">01 Discover &amp; register</a><a href="#twinPanel">02 Sync twin</a><a href="#twinPanel">03 Spatial goal</a>
-  <a href="#taskPanel">04 Split &amp; arbitrate</a><a href="#taskPanel">05 Simulate &amp; dispatch</a><a href="#logPanel">06 Log &amp; evaluate</a>
+  <a href="#taskPanel">04 Split &amp; arbitrate</a><a href="#taskPanel">05 Simulate &amp; dispatch</a><a href="#campPanel">06 Log &amp; evaluate</a>
 </nav>
 
 <main>
@@ -327,6 +327,19 @@
         <ol id="tSteps" class="steps"></ol>
       </div>
     </div>
+  </section>
+
+  <section class="panel full" id="campPanel">
+    <h2>Simulation campaign → Alloy <span class="sub muted">N random tasks rehearsed in the sandbox · logged as MCAP · uploaded to Alloy · analysed with SQL · ranked improvements. The robots never move.</span></h2>
+    <div class="row">
+      <span class="muted">trials</span><input type="number" id="cN" value="20" min="1" max="100" style="width:64px">
+      <span class="muted">playback ×</span><select id="cRate"><option>4</option><option>8</option><option selected>12</option><option>20</option></select>
+      <button class="btn-primary" id="cRun">▶ Run campaign</button><button id="cStop">Stop</button>
+      <a id="cReport" href="/campaign/report" target="_blank" style="display:none"><button>Open report ↗</button></a>
+      <span class="muted">Collision checks run every 0.1 s of task time at any playback speed. Watch it in the sandbox view above.</span>
+    </div>
+    <div class="campick" id="cStatus"></div>
+    <ol id="cFind" class="steps" style="display:none;max-height:none"></ol>
   </section>
 
   <section class="panel arm" data-id="A"></section>
@@ -886,6 +899,29 @@ function renderTwin() {
   $('#twGoal').textContent = g ? `goal [${g.xyz.map(v => v.toFixed(3)).join(', ')}] m → ${g.winner ? 'Arm ' + g.winner : 'no arm'} · ${g.reason}`
     : 'Click in the twin (or type x y z) to ask which arm should take a target.';
 }
+// ---------- simulation campaign ----------
+$('#cRun').onclick = e => send('campaign_run', { n: parseInt($('#cN').value), rate: parseFloat($('#cRate').value) }, e.currentTarget);
+$('#cStop').onclick = e => send('campaign_stop', {}, e.currentTarget);
+function renderCampaign() {
+  const c = state.campaign; if (!c) return;
+  $('#cRun').disabled = c.running; $('#cRun').innerHTML = c.running ? '<span class="spin"></span> Running…' : '▶ Run campaign';
+  const bar = c.n ? `trial ${c.trial}/${c.n} · <span class="pass">${c.passed} passed</span> · <span class="${c.failed ? 'fail' : ''}">${c.failed} failed</span>` : '';
+  const sm = c.summary;
+  $('#cStatus').innerHTML = c.running ? `<span class="spin"></span> ${esc(c.phase || '')} · ${bar}`
+    : c.error ? `<span class="fail">Campaign failed:</span> ${esc(c.error)}`
+    : sm ? `<b>${esc(c.campaign_id)}</b> · <span class="pass">${sm.passed}/${sm.trials} passed</span> · avg task ${(sm.avg_task_s || 0).toFixed(1)} s · `
+         + `closest arms ${((sm.min_arm_gap_m || 0) * 100).toFixed(1)} cm · placement error ≤ ${((sm.max_object_error_m || 0) * 1000).toFixed(1)} mm · uploaded to Alloy <code>${esc(c.alloy_path || '')}</code>`
+         + (c.query_errors?.length ? ` · <span class="fail">${c.query_errors.length} query error(s)</span>` : '')
+    : 'Runs random tasks across every scenario and several joint speeds, then uploads everything to Alloy and analyses it there.';
+  $('#cReport').style.display = c.report ? '' : 'none';
+  const key = JSON.stringify(c.findings);
+  if (renderCampaign.key !== key) {
+    renderCampaign.key = key;
+    $('#cFind').style.display = c.findings?.length ? '' : 'none';
+    $('#cFind').innerHTML = (c.findings || []).map(f => `<li><b style="color:#fff">${esc(f.title)}</b> <span class="muted">· ${esc(f.impact)}</span></li>`).join('');
+  }
+}
+
 // ---------- collection task ----------
 const sbBase = () => `${location.protocol}//${location.hostname}:${state?.task?.sandbox?.port || 8003}`;
 const vals = ids => ids.map(id => parseFloat($('#' + id).value));
@@ -1052,6 +1088,7 @@ function render() {
   renderCamera();
   renderTwin();
   renderTask();
+  renderCampaign();
   renderCalib();
   const rec = state.recording; $('#recBtn').classList.toggle('on', rec.active);
   $('#recBtn').textContent = rec.active ? `■ Recording (${rec.rows})` : '● Record';

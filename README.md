@@ -215,6 +215,23 @@ Otherwise it says what to redo. **Stop** and **E-stop** abort a running task and
 
 If an arm is offline, the plan assumes it starts parked. You can simulate such a plan, but you can't commit it.
 
+## Simulation campaign → Alloy analysis
+
+The **Simulation campaign → Alloy** panel (or the `campaign_run` command) rehearses N random collection tasks in the sandbox simulation. It mixes every scenario that's possible at the current base separation with joint speeds from 15 to 35 °/s. The robots never move. It then:
+
+1. **Logs everything as MCAP** (`narp/alloy_campaign.py`). Topics:
+   - `/sim/trial`: one per trial.
+   - `/sim/candidate`: every strategy the allocator costed.
+   - `/sim/step`: one per step, with its phase, duration, and the planner's capsule gap next to the sandbox's mesh gap.
+   - `/sim/frame`: both arms' joints and tool points, mesh gap and the object, every 0.1 s of task time.
+   - `/sim/attempt`: every random task sample.
+2. **Uploads** to Alloy at `narp/sim/<campaign_id>/`. Storage v1 accepts only `.mcap` files plus `.json`/`.yaml` sidecars.
+3. **Analyses it with SQL in Alloy** (`alloy.mesh.messages`, `get_field(data, …)`, filtered to the campaign's file). It writes `report.md` (ranked improvements with the evidence) and `analysis.json` (results and the exact SQL), and uploads the report next to the data.
+
+The report opens from the panel (`/campaign/report`). Local copies are in `data/alloy/sim_<stamp>/`, including `trials.jsonl` and the full traces. To re-run only the analysis: `~/narp312/bin/python -m narp.alloy_campaign data/alloy/sim_<stamp> --analyse-only`.
+
+The sandbox checks collisions every 0.1 s of task time whatever the playback speed. Arm-to-arm mesh distances are exact up to 1 m.
+
 ## Troubleshooting: commands refused or timing out
 
 - **After replugging or power-cycling an arm, re-run `sudo scripts/kinova_usb_alias.sh up`.** Otherwise the alias can keep pointing `192.168.1.11` at the *same* arm as `192.168.1.10`. Then both console slots drive one robot: one gets `SESSION_NOT_IN_CONTROL`, the other times out. Both arms' USB links must have an IPv4 address first (`ip -br addr`); bring a link up with `nmcli device connect <if>` or by replugging.
@@ -242,7 +259,9 @@ If an arm is offline, the plan assumes it starts parked. You can simulate such a
 | `webui/autocal.py` | Automatic depth-model calibration |
 | `webui/demos.py` | Collision-checked bimanual demo planner; shared IK |
 | `webui/tasks.py` | Collection-task allocator (zones, solo/handover strategies, cost, collision checks) |
-| `narp/sandbox_sim.py` | Sandbox MuJoCo rehearsal of a plan before it is committed |
+| `narp/sandbox_sim.py` | Sandbox MuJoCo rehearsal of a plan before it is committed; `/trace` sampled state |
+| `webui/campaign.py` | Runs N random tasks through the sandbox and collects results |
+| `narp/alloy_campaign.py` | Campaign → MCAP → Alloy upload → SQL analysis → improvement report |
 | `webui/static/index.html` | The console UI |
 | `narp/mujoco_twin.py` | MuJoCo twin service: scene, live state, overlays, arm mesh gap, views, picking |
 | `kortex_description/` | Gen3 lite + 2-finger gripper URDF and meshes (Kinova ros2_kortex, via the team fork) |

@@ -46,6 +46,8 @@ GRASP_TOL = 0.045               # tool point must be this close to the object ce
 DROP_TOL = 0.03
 HANDOVER_GAP = 0.10            # must match webui/tasks.py
 FPS = 30
+GAP_MAX = 1.0                   # arm-arm distances are measured exactly up to this (m)
+SAMPLE_DT = 0.1                 # task-time spacing of collision checks / trace samples (s), independent of playback rate
 
 app = FastAPI(title="NARP sandbox simulation")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST"], allow_headers=["*"])
@@ -92,6 +94,7 @@ class Sandbox:
         self.run_thread: threading.Thread | None = None
         self.abort = threading.Event()
         self.status: dict = {"state": "idle", "plan_id": None, "progress": 0.0, "step": None, "result": None}
+        self.last_trace: dict = {"plan_id": None, "frames": [], "steps": []}
 
     def set_preset(self, name: str) -> None:
         az, el, dist, look = PRESETS.get(name, PRESETS["iso"])
@@ -112,16 +115,17 @@ class Sandbox:
         for a in self.tips[s]:
             self.d.qpos[a] = min(0.21, max(-0.5, -0.676 * 0.85 * g + 0.149))
 
-    def measure(self, contact: bool) -> tuple[float, float, list]:
+    def measure(self, contact: bool) -> tuple[float, float, list, list | None]:
         """(min arm-arm mesh distance, min arm-table distance, collisions) at the current configuration."""
         fromto = np.zeros(6)
-        best, low, hits = 9.0, 9.0, []
+        best, low, hits, pair = 9.0, 9.0, [], None
         for ga in self.geoms["A"]:
             for gb in self.geoms["B"]:
                 if contact and ga in self.gripper["A"] and gb in self.gripper["B"]:
                     continue  # grippers meet by design during a handover
-                dist = mujoco.mj_geomDistance(self.m, self.d, ga, gb, 0.3, fromto)
-                best = min(best, dist)
+                dist = mujoco.mj_geomDistance(self.m, self.d, ga, gb, GAP_MAX, fromto)
+                if dist < best:
+                    best, pair = dist, (ga, gb)
                 if dist < 0:
                     hits.append(f"{self.m.body(self.m.geom_bodyid[ga]).name} ↔ {self.m.body(self.m.geom_bodyid[gb]).name}")
         for s in ("A", "B"):
@@ -130,7 +134,19 @@ class Sandbox:
                 low = min(low, dist)
                 if dist < -0.002:
                     hits.append(f"{self.m.body(self.m.geom_bodyid[g]).name} ↔ table")
-        return best, low, hits
+        names = None
+        if pair is not None and best < GAP_MAX:
+            names = [self.m.body(self.m.geom_bodyid[g]).name for g in pair]
+        return best, low, hits, names
+
+    def _sample(self, t, i, arm, gap, low, obj, carrier, grip) -> dict:
+        r = lambda v: [round(float(x), 4) for x in v]
+        return {"t": round(t, 3), "step": i, "moving": arm,
+                "qA": [round(math.degrees(self.d.qpos[a]), 2) for a in self.qadr["A"]],
+                "qB": [round(math.degrees(self.d.qpos[a]), 2) for a in self.qadr["B"]],
+                "toolA": r(self.tool("A")), "toolB": r(self.tool("B")),
+                "gap": round(float(gap), 4), "table_gap": round(float(low), 4), "obj": r(obj),
+                "carrier": carrier, "gripA": grip["A"], "gripB": grip["B"]}
 
     def run(self, plan: dict, rate: float) -> None:
         m, d = self.m, self.d
@@ -138,6 +154,8 @@ class Sandbox:
         total = sum(s["dur_s"] for s in steps) or 1.0
         events, collisions = [], []
         min_gap, min_table = 9.0, 9.0
+        trace, step_stats = [], []
+        self.last_trace = {"plan_id": plan.get("id"), "frames": trace, "steps": step_stats}
         try:
             with self.lock:
                 for s in ("A", "B"):
@@ -164,14 +182,19 @@ class Sandbox:
                 arm = step["arm"]
                 if step["kind"] == "grip":
                     g0, g1 = grip[arm], float(step["value"])
-                    frames = max(1, int(step["dur_s"] / rate * FPS))
+                    frames = max(1, math.ceil(step["dur_s"] / (2 * SAMPLE_DT)))
                     for k in range(frames):
                         with self.lock:
                             self.set_grip(arm, g0 + (g1 - g0) * (k + 1) / frames)
                             mujoco.mj_forward(m, d)
                         self.dirty = True
-                        time.sleep(1 / FPS)
+                        time.sleep(step["dur_s"] / rate / frames)
                     grip[arm] = g1
+                    with self.lock:
+                        trace.append(self._sample(t_sim + step["dur_s"], i, arm, trace[-1]["gap"] if trace else 9.0,
+                                                  trace[-1]["table_gap"] if trace else 9.0, obj, carrier, grip))
+                    step_stats.append({"step": i, "kind": "grip", "arm": arm, "label": step["label"],
+                                       "dur_s": step["dur_s"], "t0": round(t_sim, 3), "min_gap": None, "pair": None})
                     with self.lock:
                         dist = float(np.linalg.norm(self.tool(arm) - obj))
                     if g1 > 0.5:
@@ -203,8 +226,9 @@ class Sandbox:
                     continue
                 q0, q1 = np.array(step["from"]), np.array(step["q"])
                 dq = (q1 - q0 + 180.0) % 360.0 - 180.0
-                frames = max(2, int(step["dur_s"] / rate * FPS))
+                frames = max(2, math.ceil(step["dur_s"] / SAMPLE_DT))
                 offset = None
+                st_gap, st_pair = 9.0, None
                 if carrier:
                     with self.lock:  # object rigidly attached to the gripper: offset in the tool frame
                         offset = self.tool_R(carrier).T @ (obj - self.tool(carrier))
@@ -220,14 +244,21 @@ class Sandbox:
                             obj = self.tool(carrier) + self.tool_R(carrier) @ offset
                             d.mocap_pos[self.obj_mocap] = obj
                             mujoco.mj_forward(m, d)
-                        gap, low, hits = self.measure(step.get("contact", False))
+                        gap, low, hits, pair = self.measure(step.get("contact", False))
+                        trace.append(self._sample(t_sim + step["dur_s"] * k / frames, i, arm, gap, low, obj, carrier, grip))
+                    if gap < st_gap:
+                        st_gap, st_pair = gap, pair
                     min_gap, min_table = min(min_gap, gap), min(min_table, low)
                     for h in hits:
                         msg = f"{step['label']}: {h}"
                         if msg not in collisions:
                             collisions.append(msg)
                     self.dirty = True
-                    time.sleep(1 / FPS)
+                    time.sleep(step["dur_s"] / rate / frames)
+                step_stats.append({"step": i, "kind": "move", "arm": arm, "label": step["label"],
+                                   "dur_s": step["dur_s"], "t0": round(t_sim, 3), "contact": bool(step.get("contact")),
+                                   "min_gap": round(float(st_gap), 4), "pair": st_pair,
+                                   "planner_gap": step.get("min_link_gap_m")})
                 t_sim += step["dur_s"]
                 self.status["progress"] = t_sim / total
             placed = float(np.linalg.norm(obj[:2] - drop[:2]))
@@ -248,7 +279,8 @@ class Sandbox:
                 "collisions": collisions[:12], "events": events,
                 "min_arm_mesh_gap_m": round(min_gap, 4), "min_table_gap_m": round(min_table, 4),
                 "object_error_m": round(placed, 4), "object_final": [round(float(v), 4) for v in obj],
-                "sim_task_time_s": round(t_sim, 1), "rate": rate, "strategy": plan.get("chosen")})
+                "sim_task_time_s": round(t_sim, 1), "rate": rate, "strategy": plan.get("chosen"),
+                "n_samples": len(trace)})
         except Exception as e:  # report instead of dying silently
             self.status.update(state="error", result={"plan_id": plan.get("id"), "passed": False,
                                                        "reasons": [f"{type(e).__name__}: {e}"]})
@@ -303,10 +335,16 @@ async def run(request: Request) -> dict:
     if not plan.get("steps"):
         return {"ok": False, "error": "plan has no steps"}
     try:
-        sb.start_run(plan, max(0.5, min(20.0, float(body.get("rate", 4.0)))))
+        sb.start_run(plan, max(0.5, min(50.0, float(body.get("rate", 4.0)))))
     except RuntimeError as e:
         return {"ok": False, "error": str(e)}
     return {"ok": True}
+
+
+@app.get("/trace")
+async def trace() -> dict:
+    """Sampled state of the last (or running) rehearsal: every SAMPLE_DT of task time."""
+    return sb.last_trace
 
 
 @app.post("/stop")

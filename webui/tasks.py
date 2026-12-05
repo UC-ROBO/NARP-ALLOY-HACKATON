@@ -354,7 +354,7 @@ def _sample_point(rng, P: Planner, want: str, rmax: float = SURE_MAX) -> np.ndar
 
 
 def random_task(base_poses, limits, start, kind: str = "any", speed: float = 25.0, seed=None,
-                attempts: int = 5) -> dict:
+                attempts: int = 5, log: list | None = None) -> dict:
     """Random pick/drop pair of the requested kind whose plan is feasible; returns the plan (with plan['random'])."""
     rng = np.random.default_rng(seed)
     P = Planner(base_poses, limits, {"A": None, "B": None}, speed)
@@ -370,7 +370,11 @@ def random_task(base_poses, limits, start, kind: str = "any", speed: float = 25.
             # widen the "reliably reachable" ring on later attempts (needed for the shared zone at wide separations);
             # the real IK in allocate() decides
             rmax = min(TOPDOWN_REACH, SURE_MAX + 0.01 * n)
-            pick, drop = _sample_point(rng, P, zones[0], rmax), _sample_point(rng, P, zones[1], rmax)
+            pick = drop = None
+            for _ in range(60):  # pairs that are too close don't use up an attempt (the shared zone is narrow)
+                pick, drop = _sample_point(rng, P, zones[0], rmax), _sample_point(rng, P, zones[1], rmax)
+                if pick is None or drop is None or np.linalg.norm(pick - drop) >= 0.15:
+                    break
             if pick is None or drop is None:
                 why = (f"the arms share no table area {P.sep:.2f} m apart (top-down reach {TOPDOWN_REACH} m, "
                        f"so bases must be < {2 * TOPDOWN_REACH:.2f} m apart)" if k == "shared"
@@ -380,6 +384,10 @@ def random_task(base_poses, limits, start, kind: str = "any", speed: float = 25.
             if np.linalg.norm(pick - drop) < 0.15:
                 continue
             plan = allocate(np.round(pick, 3), np.round(drop, 3), base_poses, limits, start, speed)
+            if log is not None:
+                log.append({"kind": k, "pick": plan["task"]["pick"], "drop": plan["task"]["drop"],
+                            "zones": plan["zones"], "ok": plan["ok"], "chosen": plan["chosen"],
+                            "reason": None if plan["ok"] else plan["summary"][:160]})
             if plan["ok"] and (plan["zones"]["pick"], plan["zones"]["drop"]) == (want_zone[zones[0]], want_zone[zones[1]]):
                 plan["random"] = k
                 return plan

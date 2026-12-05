@@ -17,10 +17,11 @@ from collections import deque
 from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import calib as calibmod
+from . import campaign as campaignmod
 from . import kinematics, tasks
 from .arm import Arm
 from .registry import DEFAULT_LIMITS, DEFAULT_POSES, NARP_PY, ROOT, Registry
@@ -572,6 +573,85 @@ class TaskRunner:
 task_runner = TaskRunner()
 
 
+class CampaignRunner:
+    """N sandbox rehearsals of random tasks -> MCAP -> Alloy upload -> SQL analysis -> report (never moves the arms)."""
+
+    def __init__(self) -> None:
+        self.thread: threading.Thread | None = None
+        self.c: campaignmod.Campaign | None = None
+        self.status: dict = {"running": False, "phase": None, "trial": 0, "n": 0, "passed": 0, "failed": 0,
+                             "summary": None, "findings": None, "error": None, "report": None, "campaign_id": None}
+
+    def start(self, n: int, rate: float) -> None:
+        if self.thread and self.thread.is_alive():
+            raise RuntimeError("a campaign is already running")
+        if task_runner.exec["running"]:
+            raise RuntimeError("a task is executing on the robots")
+        if not sandbox.get("/health"):
+            sandbox.start()
+            for _ in range(60):
+                if (sandbox.get("/health") or {}).get("ok"):
+                    break
+                time.sleep(0.5)
+            else:
+                raise RuntimeError("sandbox simulation did not start (see webui/sandbox.log)")
+        self.c = campaignmod.Campaign(sandbox, {s: base_pose(s) for s in ARMS}, {s: limits(s) for s in ARMS},
+                                      log=lambda m: log(m, "error" if "FAILED" in m else "info"))
+        self.status = {**self.status, "running": True, "phase": "starting", "summary": None, "findings": None,
+                       "error": None, "report": None}
+        self.thread = threading.Thread(target=self._run, args=(n, rate), daemon=True)
+        self.thread.start()
+
+    def _run(self, n: int, rate: float) -> None:
+        log(f"Simulation campaign started: {n} trials in the sandbox")
+        try:
+            folder = self.c.run(n, rate)
+            if self.c.abort:
+                raise RuntimeError("stopped")
+            self.status["phase"] = "writing MCAP and uploading to Alloy"
+            proc = subprocess.Popen([NARP_PY, "-m", "narp.alloy_campaign", str(folder)], cwd=ROOT,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            tail = []
+            for line in proc.stdout:
+                tail = (tail + [line.rstrip()])[-15:]
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                self.status["phase"] = {"mcap": f"MCAP written ({sum(ev.get('counts', {}).values())} messages); uploading",
+                                        "uploaded": f"uploaded to Alloy {ev.get('path')}; waiting for ingestion",
+                                        "ingested": "running SQL analysis in Alloy",
+                                        "done": "done"}.get(ev.get("phase"), self.status["phase"])
+            if proc.wait() != 0:
+                raise RuntimeError("Alloy step failed: " + " | ".join(tail[-4:]))
+            an = json.loads((folder / "analysis.json").read_text())
+            ov = (an["results"].get("overall") or [{}])[0]
+            self.status.update(phase="done", report=str(folder / "report.md"), alloy_path=an["alloy_path"],
+                               summary=ov, findings=[{k: f[k] for k in ("title", "impact")} for f in an["findings"]],
+                               query_errors=list(an["errors"]))
+            log(f"Campaign done: {ov.get('passed')}/{ov.get('trials')} passed; report uploaded to {an['alloy_path']}/report")
+        except Exception as e:
+            self.status.update(error=str(e), phase="failed")
+            log(f"Campaign failed: {e}", "error")
+        finally:
+            self.status["running"] = False
+
+    def snapshot(self) -> dict:
+        st = dict(self.status)
+        if self.c:
+            st.update({k: self.c.status.get(k) for k in ("trial", "n", "passed", "failed", "campaign_id")})
+            if st["running"] and self.c.status.get("phase") not in (None, "simulated"):
+                st["phase"] = self.c.status["phase"]
+        return st
+
+    def stop(self) -> None:
+        if self.c:
+            self.c.abort = True
+
+
+campaign_runner = CampaignRunner()
+
+
 # ---------------- arm threads ----------------
 def identity_problem(arm_id: str, arm: Arm) -> str | None:
     """The micro-USB alias can silently point both slots at the same physical arm (e.g. after a replug).
@@ -678,6 +758,7 @@ def snapshot() -> dict:
                  ("min_arm_gap_m", "pair", "calibrated", "cloud_points", "objects", "options", "console")}},
         "goal": goal,
         "task": task_runner.status(),
+        "campaign": campaign_runner.snapshot(),
         "calib": {"counts": {k: len(v) for k, v in calib_pairs.items()},
                   "points": {k: [p["uv"] + [p.get("point", "tool")] for p in v] for k, v in calib_pairs.items()},
                   "result": calib_result},
@@ -936,6 +1017,12 @@ def handle(cmd: dict) -> str | None:
         pick, drop = [float(v) for v in cmd["pick"]], [float(v) for v in cmd["drop"]]
         p = task_runner.make_plan(pick, drop, float(cmd.get("speed", 25)))
         return f"Task plan: {p['chosen'] or 'no safe plan'} - {p['rule']}"
+    if c == "campaign_run":
+        campaign_runner.start(int(cmd.get("n", 20)), float(cmd.get("rate", 12)))
+        return None
+    if c == "campaign_stop":
+        campaign_runner.stop()
+        return "Campaign stopping after the current trial"
     if c == "task_random":
         p = task_runner.make_random(cmd.get("kind", "any"), float(cmd.get("speed", 25)))
         if cmd.get("simulate", True) and task_runner.sim is None:
@@ -987,6 +1074,63 @@ async def ws_endpoint(ws: WebSocket) -> None:
         pass
     finally:
         clients.discard(ws)
+
+
+@app.get("/campaign/report")
+async def campaign_report() -> Response:
+    """The last campaign's report.md, rendered as a simple page."""
+    path = campaign_runner.status.get("report")
+    if not path or not Path(path).exists():
+        return Response("No campaign report yet.", media_type="text/plain", status_code=404)
+    return Response(md_page(Path(path).read_text()), media_type="text/html")
+
+
+def md_page(md: str) -> str:
+    import html
+    import re
+    out, in_table, in_list = [], False, False
+    def inline(t: str) -> str:
+        t = html.escape(t)
+        t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+        t = re.sub(r"`(.+?)`", r"<code>\1</code>", t)
+        return re.sub(r"(?<!\w)_(.+?)_(?!\w)", r"<i>\1</i>", t)
+    for line in md.splitlines():
+        if line.startswith("|"):
+            if in_list:
+                out.append("</ul>"); in_list = False
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if all(set(c) <= {"-"} for c in cells):
+                continue
+            if not in_table:
+                out.append("<table><tr>" + "".join(f"<th>{inline(c)}</th>" for c in cells) + "</tr>")
+                in_table = True
+            else:
+                out.append("<tr>" + "".join(f"<td>{inline(c)}</td>" for c in cells) + "</tr>")
+            continue
+        if in_table:
+            out.append("</table>"); in_table = False
+        if line.startswith("- "):
+            if not in_list:
+                out.append("<ul>"); in_list = True
+            out.append(f"<li>{inline(line[2:])}</li>")
+            continue
+        if in_list:
+            out.append("</ul>"); in_list = False
+        m = re.match(r"(#+) (.*)", line)
+        if m:
+            out.append(f"<h{len(m.group(1))}>{inline(m.group(2))}</h{len(m.group(1))}>")
+        elif line.strip():
+            out.append(f"<p>{inline(line)}</p>")
+    if in_table:
+        out.append("</table>")
+    if in_list:
+        out.append("</ul>")
+    css = ("body{font:15px/1.5 Arial,sans-serif;background:#f7f2ea;color:#121212;max-width:1100px;margin:30px auto;padding:0 20px}"
+           "h1{font-size:2.4rem;text-transform:uppercase;letter-spacing:-.04em}h2{text-transform:uppercase;border-top:3px solid #121212;padding-top:14px}"
+           "h3{color:#6f2dbd}table{border-collapse:collapse;background:#fffaf2;border:3px solid #121212;box-shadow:5px 5px 0 #121212;margin:8px 0 18px;font:12px ui-monospace,monospace}"
+           "th{background:#121212;color:#fffaf2;padding:5px 8px;text-align:left}td{padding:4px 8px;border-bottom:1px solid #cfc2b3}"
+           "code{background:#e6dbf7;padding:0 4px}li{margin:3px 0}")
+    return f"<!doctype html><meta charset=utf-8><title>NARP campaign report</title><style>{css}</style>" + "\n".join(out)
 
 
 @app.get("/")
