@@ -5,6 +5,7 @@ import os
 
 os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -25,6 +26,34 @@ MAX_ANG_SPEED = 30.0  # deg/s cap for Cartesian rotation jog
 
 def _clamp(v: float, lim: float) -> float:
     return max(-lim, min(lim, float(v)))
+
+
+# ---- rotation helpers (Kortex: theta_x/y/z in degrees, R = Rz @ Ry @ Rx) ----
+def rot_from_euler(tx: float, ty: float, tz: float) -> list[list[float]]:
+    x, y, z = map(math.radians, (tx, ty, tz))
+    cx, sx, cy, sy, cz, sz = math.cos(x), math.sin(x), math.cos(y), math.sin(y), math.cos(z), math.sin(z)
+    return [[cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+            [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+            [-sy, cy * sx, cy * cx]]
+
+
+def euler_from_rot(R: list[list[float]]) -> list[float]:
+    ty = math.asin(max(-1.0, min(1.0, -R[2][0])))
+    tx = math.atan2(R[2][1], R[2][2])
+    tz = math.atan2(R[1][0], R[0][0])
+    return [math.degrees(tx), math.degrees(ty), math.degrees(tz)]
+
+
+def matmul(A, B):
+    return [[sum(A[i][k] * B[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def matvec(A, v):
+    return [sum(A[i][k] * v[k] for k in range(3)) for i in range(3)]
+
+
+def wrap180(a: float) -> float:
+    return (a + 180.0) % 360.0 - 180.0
 
 
 @dataclass
@@ -48,6 +77,11 @@ class Arm:
         self._notif_handle = None
         self._tcp = self._udp = None
         self._sessions: list[SessionManager] = []
+        self.tcp_router = None
+        # last commanded target, so rapid presses accumulate instead of restarting from "now"
+        self._target_kind: str | None = None
+        self._target_pose: list[float] | None = None
+        self._target_joints: list[float] | None = None
 
     # ---------- connection ----------
     def connect(self) -> None:
@@ -69,6 +103,7 @@ class Arm:
                 s = SessionManager(r)
                 s.CreateSession(info)
                 self._sessions.append(s)
+            self.tcp_router = tcp_router
             self.base = BaseClient(tcp_router)
             self.cyclic = BaseCyclicClient(udp_router)
             mode = Base_pb2.ServoingModeInformation(servoing_mode=Base_pb2.SINGLE_LEVEL_SERVOING)
@@ -199,6 +234,7 @@ class Arm:
         c.value = min(abs(speed), MAX_JOINT_SPEED)
         with self._lock:
             self._execute(a)
+            self._target_kind, self._target_joints = "joints", [float(v) for v in angles]
 
     def move_pose(self, pose: list[float], lin_speed: float = 0.1, ang_speed: float = 20.0) -> None:
         a = Base_pb2.Action(name="webui_pose")
@@ -209,6 +245,7 @@ class Arm:
         s.orientation = min(abs(ang_speed), MAX_ANG_SPEED)
         with self._lock:
             self._execute(a)
+            self._target_kind, self._target_pose = "pose", [float(v) for v in pose]
 
     def jog_twist(self, lin: list[float], ang: list[float], frame: str = "base") -> None:
         cmd = Base_pb2.TwistCommand(
@@ -239,3 +276,49 @@ class Arm:
         f.finger_identifier, f.value = 1, max(0.0, min(1.0, float(position)))
         with self._lock:
             self.base.SendGripperCommand(cmd)
+
+    # ---------- kinematics (computed on the arm controller) ----------
+    def fk(self, angles: list[float]) -> list[float]:
+        ja = Base_pb2.JointAngles()
+        for i, v in enumerate(angles):
+            j = ja.joint_angles.add()
+            j.joint_identifier, j.value = i, float(v) % 360.0
+        with self._lock:
+            p = self.base.ComputeForwardKinematics(ja)
+        return [p.x, p.y, p.z, p.theta_x, p.theta_y, p.theta_z]
+
+    def ik(self, pose: list[float], guess: list[float] | None = None) -> list[float]:
+        """Joint solution for a tool pose; raises if the pose is unreachable."""
+        d = Base_pb2.IKData()
+        p = d.cartesian_pose
+        p.x, p.y, p.z, p.theta_x, p.theta_y, p.theta_z = map(float, pose)
+        for i, v in enumerate(guess or [j["pos"] for j in self.last_feedback["joints"]]):
+            g = d.guess.joint_angles.add()
+            g.joint_identifier, g.value = i, float(v) % 360.0
+        with self._lock:
+            ja = self.base.ComputeInverseKinematics(d)
+        return [j.value for j in ja.joint_angles]
+
+    # ---------- discrete step moves ("press", not "hold") ----------
+    def step_base_pose(self) -> list[float]:
+        if self.action_running and self._target_kind == "pose" and self._target_pose:
+            return list(self._target_pose)
+        return list(self.last_feedback["tool"])
+
+    def step_base_joints(self) -> list[float]:
+        if self.action_running and self._target_kind == "joints" and self._target_joints:
+            return list(self._target_joints)
+        return [j["pos"] for j in self.last_feedback["joints"]]
+
+    def plan_step_pose(self, dlin: list[float], dang: list[float], frame: str = "base") -> list[float]:
+        cur = self.step_base_pose()
+        R = rot_from_euler(*cur[3:])
+        d = matvec(R, dlin) if frame == "tool" else list(dlin)
+        Rd = rot_from_euler(*dang)
+        Rn = matmul(R, Rd) if frame == "tool" else matmul(Rd, R)
+        return [cur[0] + d[0], cur[1] + d[1], cur[2] + d[2], *euler_from_rot(Rn)]
+
+    def plan_step_joint(self, joint: int, delta: float) -> list[float]:
+        q = self.step_base_joints()
+        q[joint] = q[joint] + delta
+        return q

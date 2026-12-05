@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kinova Dual Console</title>
+<title>NARP Fleet Console</title>
 <style>
   :root {
     --bg: #0e1116; --panel: #161b22; --panel2: #1c232d; --line: #2a3340;
     --text: #e6edf3; --muted: #8b98a8; --accent: #4aa3ff;
-    --a: #4aa3ff; --b: #f0a640; --ok: #3fb950; --warn: #d29922; --bad: #f85149;
+    --a: #4aa3ff; --b: #f0a640; --cam: #b78cff; --ok: #3fb950; --warn: #d29922; --bad: #f85149;
     --radius: 10px; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
@@ -24,10 +24,13 @@
   .dot.on { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
   .spacer { flex: 1; }
   button { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line);
-           border-radius: 8px; padding: 7px 12px; cursor: pointer; user-select: none; touch-action: none; }
+           border-radius: 8px; padding: 7px 12px; cursor: pointer; user-select: none; }
   button:hover { border-color: #3d4a5c; background: #222b37; }
-  button:active, button.held { background: #2b3747; border-color: var(--accent); }
+  button:active { background: #2b3747; border-color: var(--accent); transform: translateY(1px); }
   button:disabled { opacity: .4; cursor: not-allowed; }
+  button.flash { border-color: var(--accent); box-shadow: 0 0 0 2px #4aa3ff44; }
+  button.denied { border-color: var(--bad); box-shadow: 0 0 0 2px #f8514944; }
+  .btn-primary { background: #1f3a5c; border-color: #2f5f96; }
   .btn-stop { background: #3a1416; border-color: #7a2328; color: #ffb3b0; font-weight: 700; }
   .btn-stop:hover { background: #4d1a1d; }
   .btn-estop { background: var(--bad); border-color: #ff7b72; color: #fff; font-weight: 800; letter-spacing: .5px; }
@@ -37,7 +40,8 @@
          grid-template-columns: 1fr 1fr; }
   .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; min-width: 0; }
   .panel h2 { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: var(--muted);
-              text-transform: uppercase; letter-spacing: .8px; display: flex; align-items: center; gap: 8px; }
+              text-transform: uppercase; letter-spacing: .8px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .panel h2 .sub { text-transform: none; letter-spacing: 0; font-weight: 400; }
   .full { grid-column: 1 / -1; }
   .arm h2 .tag { width: 10px; height: 10px; border-radius: 3px; }
   .arm[data-id=A] h2 .tag { background: var(--a); } .arm[data-id=B] h2 .tag { background: var(--b); }
@@ -45,7 +49,7 @@
   .state { font-family: var(--mono); font-size: 12px; padding: 3px 8px; border-radius: 6px; background: var(--panel2); }
   .state.ready { color: var(--ok); } .state.fault { color: var(--bad); } .state.busy { color: var(--warn); }
   .kv { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 10px; }
-  .kv div { background: var(--panel2); border-radius: 6px; padding: 6px 8px; }
+  .kv div { background: var(--panel2); border-radius: 6px; padding: 6px 8px; min-width: 0; }
   .kv span { display: block; font-size: 11px; color: var(--muted); }
   .kv b { font-family: var(--mono); font-weight: 500; font-size: 13px; }
   table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
@@ -61,23 +65,28 @@
   .row + .row { margin-top: 8px; }
   .muted { color: var(--muted); font-size: 12px; }
   .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-  .seg button { border: 0; border-radius: 0; background: var(--panel2); }
+  .seg button { border: 0; border-radius: 0; background: var(--panel2); padding: 6px 10px; }
   .seg button + button { border-left: 1px solid var(--line); }
   .seg button.sel { background: var(--accent); color: #fff; }
   .seg button.sel[data-v=A] { background: var(--a); } .seg button.sel[data-v=B] { background: var(--b); color: #1a1205; }
   .seg button.sel[data-v=AB] { background: linear-gradient(90deg, var(--a), var(--b)); color: #fff; }
   label.chk { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; cursor: pointer; }
-  input[type=range] { accent-color: var(--accent); width: 140px; }
-  input[type=text] { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line);
-                     border-radius: 8px; padding: 7px 10px; width: 160px; }
-  .coord { display: grid; grid-template-columns: auto auto 1fr; gap: 18px; align-items: start; }
-  .pad { display: grid; grid-template-columns: repeat(3, 52px); grid-auto-rows: 44px; gap: 6px; }
+  input[type=range] { accent-color: var(--accent); width: 120px; }
+  input[type=text], input[type=number] { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line);
+                     border-radius: 8px; padding: 6px 8px; }
+  input[type=text] { width: 160px; }
+  input[type=number] { width: 78px; font-family: var(--mono); font-size: 12px; }
+  .coord { display: grid; grid-template-columns: auto auto 1fr; gap: 22px; align-items: start; margin-top: 14px; }
+  .pad { display: grid; grid-template-columns: repeat(3, 56px); grid-auto-rows: 44px; gap: 6px; }
   .pad button { padding: 0; font-family: var(--mono); font-size: 13px; }
   .padlbl { font-size: 11px; color: var(--muted); margin-bottom: 6px; text-transform: uppercase; letter-spacing: .6px; }
-  .jjog { display: grid; grid-template-columns: 34px 44px 44px; gap: 5px 6px; align-items: center; font-family: var(--mono); font-size: 12px; }
-  .jjog button { padding: 5px 0; }
-  .views { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  canvas { width: 100%; height: 240px; background: #0b0f14; border: 1px solid var(--line); border-radius: 8px; display: block; }
+  .jjog { display: grid; grid-template-columns: 30px 48px 48px 70px; gap: 5px 6px; align-items: center; font-family: var(--mono); font-size: 12px; }
+  .jjog button { padding: 6px 0; }
+  .jjog .val { color: var(--muted); text-align: right; }
+  .views { display: grid; grid-template-columns: 1.3fr 1fr; gap: 10px; }
+  canvas { width: 100%; height: 300px; background: #0b0f14; border: 1px solid var(--line); border-radius: 8px; display: block; }
+  .clearance { font-family: var(--mono); font-size: 12px; padding: 3px 8px; border-radius: 6px; background: var(--panel2); }
+  .clearance.bad { color: var(--bad); } .clearance.ok { color: var(--ok); }
   .wp { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; background: var(--panel2); margin-top: 6px; }
   .wp.cur { outline: 1px solid var(--accent); }
   .wp .n { flex: 1; font-family: var(--mono); font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
@@ -86,9 +95,43 @@
   .log div { padding: 2px 0; border-bottom: 1px solid #1f2630; color: var(--muted); }
   .log div.error { color: var(--bad); }
   .toast { position: fixed; right: 16px; bottom: 16px; background: #3a1416; border: 1px solid var(--bad); color: #ffd1ce;
-           padding: 10px 14px; border-radius: 8px; max-width: 420px; display: none; z-index: 20; }
+           padding: 10px 14px; border-radius: 8px; max-width: 460px; display: none; z-index: 20; }
   .offline { opacity: .45; pointer-events: none; }
   kbd { font-family: var(--mono); font-size: 11px; background: var(--panel2); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+  /* registry */
+  .reg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; margin-top: 12px; }
+  .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 12px; min-width: 0; }
+  .card.new { border-style: dashed; border-color: var(--accent); }
+  .card h3 { margin: 0 0 4px; font-size: 14px; font-family: var(--mono); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .card .ty { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+  .chip { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); font-family: system-ui; font-weight: 500; }
+  .chip.online { color: var(--ok); border-color: #2e6b39; } .chip.offline { color: var(--bad); border-color: #7a2328; }
+  .chip.new { color: var(--accent); border-color: #2f5f96; } .chip.warn { color: var(--warn); border-color: #6b5316; }
+  dl { display: grid; grid-template-columns: 112px 1fr; gap: 3px 10px; margin: 0; font-size: 12px; }
+  dt { color: var(--muted); } dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+  .posebox { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  .posebox label { font-size: 11px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
+  details { margin-top: 8px; } summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+  .camwrap { position: relative; aspect-ratio: 16 / 9; background: #0b0f14; border: 1px solid var(--line);
+             border-radius: 8px; overflow: hidden; margin-top: 10px; cursor: crosshair; }
+  .camwrap img, .camwrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; border: 0; border-radius: 0; background: none; }
+  .camwrap img { object-fit: fill; }
+  .camph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; text-align: center; padding: 16px; }
+  .campick { font-family: var(--mono); font-size: 12px; margin-top: 8px; min-height: 18px; }
+  .custom { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; }
+  .custom input { width: 64px; }
+  .custom input.on { border-color: var(--accent); color: #fff; }
+  .twinwrap { position: relative; height: 560px; margin-top: 10px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #0b0f14; }
+  .twinwrap img { display: block; width: 100%; height: 100%; object-fit: contain; cursor: grab; user-select: none; }
+  .twinwrap img:active { cursor: grabbing; }
+  .twinph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); }
+  .twinhud { position: absolute; left: 10px; top: 10px; font-family: var(--mono); font-size: 12px; color: var(--muted);
+             background: #0b0f14cc; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; pointer-events: none; line-height: 1.6; }
+  .twinhud b { color: var(--text); font-weight: 600; }
+  .calbox { margin-top: 12px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 8px; }
+  .calbox ol { margin: 6px 0 0 18px; padding: 0; color: var(--muted); font-size: 12px; }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--muted); border-top-color: transparent; border-radius: 50%; animation: s 0.8s linear infinite; vertical-align: -2px; }
+  @keyframes s { to { transform: rotate(360deg); } }
   @media (max-width: 1000px) {
     main { grid-template-columns: 1fr; }
     .coord { grid-template-columns: 1fr; }
@@ -98,10 +141,11 @@
 </head>
 <body>
 <header>
-  <h1>Kinova Dual Console</h1>
+  <h1>NARP Fleet Console</h1>
   <span class="pill"><span class="dot" id="dotA"></span>Arm A <span id="ipA"></span></span>
   <span class="pill"><span class="dot" id="dotB"></span>Arm B <span id="ipB"></span></span>
   <span class="pill"><span class="dot" id="dotWs"></span>link</span>
+  <span class="clearance" id="clearHdr">clearance –</span>
   <span class="spacer"></span>
   <button class="btn-rec" id="recBtn" title="Log both arms' feedback to webui/recordings/*.jsonl">● Record</button>
   <button class="btn-stop" id="stopAll" title="Space">■ STOP ALL</button>
@@ -109,11 +153,71 @@
 </header>
 
 <main>
+  <section class="panel full" id="regPanel">
+    <h2>1 · Discover &amp; Register <span class="sub muted" id="regSub"></span></h2>
+    <div class="row">
+      <button class="btn-primary" id="discoverBtn">Discover devices</button>
+      <button id="registerBtn" disabled>Register all discovered</button>
+      <button id="alloyBtn" title="Upload the registry as MCAP + metadata to Alloy (narp/registry/…)">Push registry to Alloy</button>
+      <span class="muted" id="discStatus"></span>
+    </div>
+    <p class="muted" style="margin:10px 0 0">Every robot (any controller) and the centre depth camera report
+      <code>robot_id · type · control_arch · base_pose · reach_limits · joints · sensors</code>.
+      Base poses are in the shared workspace frame (origin on the table between the arms, z up, metres, yaw in degrees) —
+      measure and enter them; collision checks use them.</p>
+    <div class="reg-grid" id="regGrid"></div>
+  </section>
+
+  <section class="panel full" id="twinPanel">
+    <h2>Digital twin <span class="sub muted">MuJoCo · real Gen3 lite URDF driven by live joints · OAK-D point cloud and detected objects</span></h2>
+    <div class="row">
+      <div class="seg" id="twView"><button data-v="iso" class="sel">Iso</button><button data-v="front">Front</button><button data-v="side">Side</button><button data-v="top">Top</button><button data-v="camera">Camera POV</button></div>
+      <label class="chk"><input type="checkbox" id="twCloud" checked> point cloud</label>
+      <label class="chk"><input type="checkbox" id="twObjects" checked> objects</label>
+      <label class="chk"><input type="checkbox" id="twReach"> reach domes</label>
+      <label class="chk"><input type="checkbox" id="twClear" checked> clearance</label>
+      <button id="twToggle">Restart twin</button>
+    </div>
+    <div class="twinwrap" id="twinWrap">
+      <img id="twImg" alt="MuJoCo twin" draggable="false">
+      <div class="twinph" id="twPh">Starting MuJoCo twin…</div>
+      <div class="twinhud" id="twinHud"></div>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <span class="muted">Drag to orbit · shift-drag to pan · wheel to zoom · click to set a goal</span>
+      <span style="flex:1"></span>
+      <span class="muted">Goal x y z (m)</span>
+      <input type="number" step="0.01" id="gx" value="0" style="width:72px"><input type="number" step="0.01" id="gy" value="0" style="width:72px"><input type="number" step="0.01" id="gz" value="0.2" style="width:72px">
+      <button id="goalBtn">Which arm?</button><button id="goalClr">Clear</button>
+    </div>
+    <div class="campick" id="twGoal"></div>
+    <div class="calbox">
+      <div class="row">
+        <b>Calibrate camera ↔ arms</b>
+        <div class="seg" id="calArm"><button data-v="A" class="sel">Arm A</button><button data-v="B">Arm B</button></div>
+        <span class="muted">click on</span>
+        <div class="seg" id="calPoint"><button data-v="tool" class="sel">Fingertips</button><button data-v="wrist">Wrist</button><button data-v="elbow">Elbow</button><button data-v="shoulder">Shoulder</button></div>
+        <label class="chk"><input type="checkbox" id="calMode"> calibration click mode</label>
+        <span class="muted" id="calCounts"></span>
+        <button id="calUndo">Undo point</button><button id="calClear">Clear arm</button>
+        <button class="btn-primary" id="calSolve">Solve &amp; save</button>
+      </div>
+      <ol>
+        <li>Start the camera, tick <i>calibration click mode</i>, pick an arm.</li>
+        <li><b>No motion needed:</b> with the arm still, choose <i>Shoulder</i>, <i>Elbow</i>, <i>Wrist</i>, <i>Fingertips</i> in turn and click the centre of that joint in the <b>Live camera</b> image.
+          Each click pairs the depth point with that joint's position from the arm's own kinematics.</li>
+        <li>More points = better: step the arm somewhere else and click the joints again (aim for 6+ points per arm, not all in a line).</li>
+        <li>Do the other arm, then <i>Solve &amp; save</i>. Each click hits the joint's surface, not its axis, so expect ~2–4 cm rms.</li>
+      </ol>
+      <div class="campick" id="calResult"></div>
+    </div>
+  </section>
+
   <section class="panel arm" data-id="A"></section>
   <section class="panel arm" data-id="B"></section>
 
   <section class="panel full">
-    <h2>Coordinate</h2>
+    <h2>Coordinate <span class="sub muted">press = one step · every step is checked for floor, reach and arm-to-arm clearance first</span></h2>
     <div class="row">
       <span class="muted">Target</span>
       <div class="seg" id="target">
@@ -123,18 +227,30 @@
         <input type="checkbox" id="mirror"> Mirror B</label>
       <span class="muted">Frame</span>
       <div class="seg" id="frame"><button data-v="base" class="sel">Base</button><button data-v="tool">Tool</button></div>
-      <span class="muted">Linear <b id="linV"></b></span><input type="range" id="lin" min="0.01" max="0.15" step="0.01" value="0.05">
-      <span class="muted">Joint <b id="jointV"></b></span><input type="range" id="jspd" min="2" max="40" step="1" value="15">
     </div>
-    <div class="coord" style="margin-top:14px">
+    <div class="row">
+      <span class="muted">Step</span>
+      <div class="seg" id="linStep">
+        <button data-v="0.005">5 mm</button><button data-v="0.01" class="sel">1 cm</button><button data-v="0.02">2 cm</button><button data-v="0.05">5 cm</button>
+      </div>
+      <label class="custom" title="Custom translation step, 0.5–200 mm">custom <input type="number" id="linCustom" min="0.5" max="200" step="0.5" value="10"> mm</label>
+      <span class="muted">Angle</span>
+      <div class="seg" id="angStep">
+        <button data-v="1">1°</button><button data-v="5" class="sel">5°</button><button data-v="10">10°</button><button data-v="15">15°</button>
+      </div>
+      <label class="custom" title="Custom rotation / joint step, 0.1–45°">custom <input type="number" id="angCustom" min="0.1" max="45" step="0.5" value="5"> °</label>
+      <span class="muted">Speed <b id="linV"></b></span><input type="range" id="lin" min="0.02" max="0.15" step="0.01" value="0.08">
+      <span class="muted">Joint/rot <b id="jointV"></b></span><input type="range" id="jspd" min="5" max="40" step="1" value="25">
+    </div>
+    <div class="coord">
       <div>
-        <div class="padlbl">Translate (hold)</div>
+        <div class="padlbl">Translate</div>
         <div class="pad" id="padT"></div>
-        <div class="padlbl" style="margin-top:10px">Rotate (hold)</div>
+        <div class="padlbl" style="margin-top:10px">Rotate</div>
         <div class="pad" id="padR"></div>
       </div>
       <div>
-        <div class="padlbl">Joint jog (hold)</div>
+        <div class="padlbl">Joint step</div>
         <div class="jjog" id="jjog"></div>
       </div>
       <div>
@@ -151,14 +267,30 @@
           <button id="copyAB" title="Move Arm B to Arm A's joint angles">Copy A → B</button>
           <button id="copyBA" title="Move Arm A to Arm B's joint angles">Copy B → A</button>
         </div>
-        <p class="muted" style="margin-top:12px">Jogs stop automatically when you release the button or leave the window.
-          <kbd>Space</kbd> stops everything. Speeds are capped server-side (0.15 m/s, 40 °/s).</p>
+        <p class="muted" style="margin-top:12px">Each press moves the selected arm(s) by exactly one step and stops.
+          Quick repeated presses add up. Refused steps flash red and say why.
+          <kbd>Space</kbd> stops everything. Speed caps: 0.15 m/s, 40 °/s.</p>
       </div>
     </div>
   </section>
 
   <section class="panel">
-    <h2>Workspace <span class="muted" style="text-transform:none;letter-spacing:0">tool positions, each in its own base frame</span></h2>
+    <h2>Live camera <span class="sub muted" id="camSub"></span></h2>
+    <div class="row">
+      <button class="btn-primary" id="camToggle">Start camera</button>
+      <div class="seg" id="camView"><button data-v="rgb" class="sel">RGB</button><button data-v="depth">Depth</button><button data-v="blend">Blend</button></div>
+      <span class="muted" id="camStat"></span>
+    </div>
+    <div class="camwrap" id="camWrap">
+      <img id="camImg" alt="">
+      <canvas id="camMark"></canvas>
+      <div class="camph" id="camPh">Camera off. Press “Start camera”.</div>
+    </div>
+    <div class="campick muted" id="camPick">Click the image to read depth at that point.</div>
+  </section>
+
+  <section class="panel">
+    <h2>Workspace <span class="sub muted">shared frame, from registered base poses</span></h2>
     <div class="views"><canvas id="topView"></canvas><canvas id="sideView"></canvas></div>
   </section>
 
@@ -177,7 +309,7 @@
     <div id="wpList"></div>
   </section>
 
-  <section class="panel full">
+  <section class="panel">
     <h2>Events</h2>
     <div class="log" id="log"></div>
   </section>
@@ -187,10 +319,13 @@
 <script>
 const $ = s => document.querySelector(s);
 const ARM_IDS = ['A', 'B'];
-let ws, state = null, target = ['A', 'B'], frame = 'base';
+let ws, state = null, reg = null, target = ['A', 'B'], frame = 'base';
+let linStep = 0.01, angStep = 5;
 const trails = { A: [], B: [] };
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 // ---------- websocket ----------
+let lastBtn = null;
 function connect() {
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   ws.onopen = () => $('#dotWs').classList.add('on');
@@ -198,25 +333,33 @@ function connect() {
   ws.onmessage = e => {
     const m = JSON.parse(e.data);
     if (m.type === 'state') { state = m; render(); }
-    else if (m.type === 'error') toast(m.msg);
+    else if (m.type === 'registry') { reg = m; renderRegistry(); }
+    else if (m.type === 'error') {
+      toast(m.msg);
+      if (lastBtn) { const b = lastBtn; b.classList.add('denied'); setTimeout(() => b.classList.remove('denied'), 600); }
+    }
   };
 }
-function send(cmd, extra = {}) {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ cmd, targets: target, ...extra }));
+function send(cmd, extra = {}, btn = null) {
+  if (!ws || ws.readyState !== 1) { toast('Not connected to the console server'); return; }
+  lastBtn = btn;
+  if (btn) { btn.classList.add('flash'); setTimeout(() => btn.classList.remove('flash'), 180); }
+  ws.send(JSON.stringify({ cmd, targets: target, ...extra }));
 }
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.style.display = 'block';
   clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = 'none', 4000);
 }
 
-// ---------- arm panels ----------
-const fmt = (v, d = 1) => v == null ? '–' : Number(v).toFixed(d);
+// ---------- arm panels (built once, updated in place) ----------
+const fmt = (v, d = 1) => v == null || Number.isNaN(v) ? '–' : Number(v).toFixed(d);
 const wrap180 = a => ((a + 180) % 360 + 360) % 360 - 180;
+const armEls = {};
 
 function buildArm(id) {
   const el = document.querySelector(`.arm[data-id=${id}]`);
   el.innerHTML = `
-    <h2><span class="tag"></span>Arm ${id} <span class="muted" style="text-transform:none" data-f="ip"></span></h2>
+    <h2><span class="tag"></span>Arm ${id} <span class="sub muted" data-f="ip"></span></h2>
     <div class="head">
       <span class="state" data-f="state">offline</span>
       <div class="row">
@@ -236,41 +379,56 @@ function buildArm(id) {
     </div>`;
   el.querySelectorAll('button[data-a]').forEach(b => b.onclick = () => {
     const a = b.dataset.a, t = { targets: [id] };
-    if (a === 'open') send('gripper', { ...t, value: 0 });
-    else if (a === 'close') send('gripper', { ...t, value: 1 });
-    else send(a, t);
+    if (a === 'open') send('gripper', { ...t, value: 0 }, b);
+    else if (a === 'close') send('gripper', { ...t, value: 1 }, b);
+    else send(a, t, b);
   });
+  const f = {}; el.querySelectorAll('[data-f]').forEach(x => f[x.dataset.f] = x);
+  armEls[id] = { el, f, rows: [], body: el.querySelector('.body') };
+}
+
+function ensureJointRows(id, n) {
+  const A = armEls[id];
+  if (A.rows.length === n) return;
+  A.f.joints.innerHTML = '';
+  A.rows = [];
+  for (let i = 0; i < n; i++) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>J${i + 1}</td><td></td><td class="bar"><div class="track"><div class="fill"></div></div></td><td></td><td></td><td></td>`;
+    A.f.joints.appendChild(tr);
+    const td = tr.querySelectorAll('td');
+    A.rows.push({ tr, ang: td[1], fill: tr.querySelector('.fill'), vel: td[3], tq: td[4], temp: td[5] });
+  }
 }
 
 function renderArm(id, s) {
-  const el = document.querySelector(`.arm[data-id=${id}]`);
-  const f = k => el.querySelector(`[data-f=${k}]`);
+  const A = armEls[id], f = A.f;
   $('#dot' + id).classList.toggle('on', s.connected);
   $('#ip' + id).textContent = s.ip;
-  f('ip').textContent = s.ip;
-  el.querySelector('.body').classList.toggle('offline', !s.connected);
-  const st = f('state');
-  if (!s.connected || !s.fb) { st.textContent = s.error ? 'offline · ' + s.error.slice(0, 60) : 'connecting…'; st.className = 'state fault'; return; }
+  f.ip.textContent = s.ip;
+  A.body.classList.toggle('offline', !s.connected);
+  if (!s.connected || !s.fb) { f.state.textContent = s.error ? 'offline · ' + s.error.slice(0, 60) : 'connecting…'; f.state.className = 'state fault'; return; }
   const fb = s.fb;
   const busy = fb.action_running || fb.joints.some(j => Math.abs(j.vel) > 0.5);
-  st.textContent = fb.state + (fb.faults ? ' · FAULT' : '') + (busy ? ' · moving' : '');
-  st.className = 'state ' + (fb.faults || fb.state.includes('FAULT') ? 'fault' : busy ? 'busy' : 'ready');
+  f.state.textContent = fb.state + (fb.faults ? ' · FAULT' : '') + (busy ? ' · moving' : '');
+  f.state.className = 'state ' + (fb.faults || fb.state.includes('FAULT') ? 'fault' : busy ? 'busy' : 'ready');
   const [x, y, z, tx, ty, tz] = fb.tool;
-  f('x').textContent = fmt(x, 3); f('y').textContent = fmt(y, 3); f('z').textContent = fmt(z, 3);
-  f('tx').textContent = fmt(tx); f('ty').textContent = fmt(ty); f('tz').textContent = fmt(tz);
-  f('grip').textContent = fb.gripper == null ? 'none' : fmt(fb.gripper, 0) + ' %';
-  f('pwr').textContent = `${fmt(fb.voltage)} V ${fmt(fb.current, 2)} A`;
-  f('cpu').textContent = fmt(fb.temp_cpu) + ' °C';
-  f('joints').innerHTML = fb.joints.map((j, i) => {
-    const a = wrap180(j.pos), pct = (a + 180) / 3.6;
-    return `<tr class="${j.fault ? 'fault' : ''}"><td>J${i + 1}</td><td>${fmt(a)}</td>
-      <td class="bar"><div class="track"><div class="fill" style="left:${Math.min(pct, 50)}%;width:${Math.abs(pct - 50)}%"></div></div></td>
-      <td>${fmt(j.vel)}</td><td>${fmt(j.torque, 2)}</td><td>${fmt(j.temp, 0)}</td></tr>`;
-  }).join('');
-  trails[id].push([x, y, z]); if (trails[id].length > 300) trails[id].shift();
+  f.x.textContent = fmt(x, 3); f.y.textContent = fmt(y, 3); f.z.textContent = fmt(z, 3);
+  f.tx.textContent = fmt(tx); f.ty.textContent = fmt(ty); f.tz.textContent = fmt(tz);
+  f.grip.textContent = fb.gripper == null ? 'none' : fmt(fb.gripper, 0) + ' %';
+  f.pwr.textContent = `${fmt(fb.voltage)} V ${fmt(fb.current, 2)} A`;
+  f.cpu.textContent = fmt(fb.temp_cpu) + ' °C';
+  ensureJointRows(id, fb.joints.length);
+  fb.joints.forEach((j, i) => {
+    const r = A.rows[i], a = wrap180(j.pos), pct = (a + 180) / 3.6;
+    r.tr.classList.toggle('fault', j.fault);
+    r.ang.textContent = fmt(a); r.vel.textContent = fmt(j.vel); r.tq.textContent = fmt(j.torque, 2); r.temp.textContent = fmt(j.temp, 0);
+    r.fill.style.left = Math.min(pct, 50) + '%'; r.fill.style.width = Math.abs(pct - 50) + '%';
+  });
+  if (s.world_tool) { trails[id].push(s.world_tool); if (trails[id].length > 400) trails[id].shift(); }
 }
 
-// ---------- coordination controls ----------
+// ---------- coordination controls (press = one step) ----------
 function seg(id, cb) {
   const el = $(id);
   el.querySelectorAll('button').forEach(b => b.onclick = () => {
@@ -279,75 +437,96 @@ function seg(id, cb) {
 }
 seg('#target', v => target = v === 'AB' ? ['A', 'B'] : [v]);
 seg('#frame', v => frame = v);
+seg('#linStep', v => { linStep = parseFloat(v); $('#linCustom').value = +(linStep * 1000).toFixed(1); $('#linCustom').classList.remove('on'); relabel(); });
+seg('#angStep', v => { angStep = parseFloat(v); $('#angCustom').value = angStep; $('#angCustom').classList.remove('on'); relabel(); });
+// custom step values (server also refuses > 200 mm / > 45°)
+function customStep(input, segId, min, max, apply) {
+  const set = () => {
+    let v = parseFloat(input.value);
+    if (Number.isNaN(v)) return;
+    v = Math.min(max, Math.max(min, v)); input.value = v;
+    apply(v);
+    let matched = false;
+    document.querySelectorAll(`${segId} button`).forEach(b => {
+      const m = Math.abs(parseFloat(b.dataset.v) - (segId === '#linStep' ? v / 1000 : v)) < 1e-9;
+      b.classList.toggle('sel', m); matched ||= m;
+    });
+    input.classList.toggle('on', !matched);
+    relabel();
+  };
+  input.addEventListener('change', set);
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') { set(); input.blur(); } });
+}
+customStep($('#linCustom'), '#linStep', 0.5, 200, v => linStep = v / 1000);
+customStep($('#angCustom'), '#angStep', 0.1, 45, v => angStep = v);
+const fmtLin = m => m < 0.01 ? `${+(m * 1000).toFixed(1)}mm` : `${+(m * 100).toFixed(1)}cm`;
 const lin = $('#lin'), jspd = $('#jspd');
 const showSpeeds = () => { $('#linV').textContent = lin.value + ' m/s'; $('#jointV').textContent = jspd.value + ' °/s'; };
 lin.oninput = jspd.oninput = showSpeeds; showSpeeds();
 
-// Hold-to-jog: resend every 100 ms (server watchdog stops after 350 ms of silence).
-let jogTimer = null, jogBtn = null;
-function startJog(btn, fn) {
-  stopJog(false); jogBtn = btn; btn.classList.add('held'); fn(); jogTimer = setInterval(fn, 100);
-}
-function stopJog(sendStop = true) {
-  if (jogTimer) { clearInterval(jogTimer); jogTimer = null; if (sendStop) send('stop'); }
-  if (jogBtn) { jogBtn.classList.remove('held'); jogBtn = null; }
-}
-function holdable(btn, fn) {
-  btn.addEventListener('pointerdown', e => { e.preventDefault(); btn.setPointerCapture(e.pointerId); startJog(btn, fn); });
-  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(ev => btn.addEventListener(ev, () => stopJog()));
-}
-window.addEventListener('blur', () => stopJog());
-document.addEventListener('visibilitychange', () => document.hidden && stopJog());
-
+const padButtons = [];
 function buildPad(el, labels, kind) {
-  // layout: [ , +b, ], [-a, , +a], [ , -b, ] plus third axis in corners
   const cells = [
-    [labels[2] + '+', 2, 1], [labels[1] + '+', 1, 1], [labels[2] + '−', 2, -1],
-    [labels[0] + '−', 0, -1], ['', null], [labels[0] + '+', 0, 1],
-    ['', null], [labels[1] + '−', 1, -1], ['', null],
+    [2, 1], [1, 1], [2, -1],
+    [0, -1], null, [0, 1],
+    null, [1, -1], null,
   ];
-  cells.forEach(([txt, axis, dir]) => {
+  cells.forEach(c => {
     const b = document.createElement('button');
-    if (axis === null || axis === undefined) { b.style.visibility = 'hidden'; el.appendChild(b); return; }
-    b.textContent = txt;
-    holdable(b, () => {
+    if (!c) { b.style.visibility = 'hidden'; el.appendChild(b); return; }
+    const [axis, dir] = c;
+    b.dataset.label = labels[axis] + (dir > 0 ? '+' : '−');
+    b.dataset.kind = kind; b.dataset.dir = dir;
+    b.onclick = () => {
       const l = [0, 0, 0], a = [0, 0, 0];
-      if (kind === 'lin') l[axis] = dir * parseFloat(lin.value);
-      else a[axis] = dir * parseFloat(jspd.value);
-      send('jog_twist', { lin: l, ang: a, frame, mirror: $('#mirror').checked });
-    });
+      if (kind === 'lin') l[axis] = dir * linStep; else a[axis] = dir * angStep;
+      send('step_pose', { lin: l, ang: a, frame, mirror: $('#mirror').checked,
+                          lin_speed: +lin.value, ang_speed: +jspd.value }, b);
+    };
+    padButtons.push(b);
     el.appendChild(b);
   });
+}
+function relabel() {
+  padButtons.forEach(b => {
+    const step = b.dataset.kind === 'lin' ? fmtLin(linStep) : +angStep.toFixed(2) + '°';
+    b.innerHTML = `${b.dataset.label}<br><span class="muted" style="font-size:10px">${step}</span>`;
+  });
+  document.querySelectorAll('#jjog button').forEach(b => b.textContent = (b.dataset.dir > 0 ? '+' : '−') + +angStep.toFixed(2) + '°');
 }
 buildPad($('#padT'), ['X', 'Y', 'Z'], 'lin');
 buildPad($('#padR'), ['Rx', 'Ry', 'Rz'], 'ang');
 
+const jointVals = [];
 function buildJointJog(n) {
-  const el = $('#jjog'); if (el.dataset.n == n) return; el.dataset.n = n; el.innerHTML = '';
+  const el = $('#jjog'); if (el.dataset.n == n) return; el.dataset.n = n; el.innerHTML = ''; jointVals.length = 0;
   for (let i = 0; i < n; i++) {
     const l = document.createElement('span'); l.textContent = 'J' + (i + 1); el.appendChild(l);
     [-1, 1].forEach(d => {
-      const b = document.createElement('button'); b.textContent = d < 0 ? '−' : '+';
-      holdable(b, () => send('jog_joint', { joint: i, speed: d * parseFloat(jspd.value) }));
+      const b = document.createElement('button'); b.dataset.dir = d;
+      b.onclick = () => send('step_joint', { joint: i, delta: d * angStep, speed: +jspd.value }, b);
       el.appendChild(b);
     });
+    const v = document.createElement('span'); v.className = 'val'; el.appendChild(v); jointVals.push(v);
   }
+  relabel();
 }
 buildJointJog(6);
+relabel();
 
 document.querySelectorAll('button[data-grip]').forEach(b => b.onclick = () => {
-  $('#grip').value = b.dataset.grip; send('gripper', { value: parseFloat(b.dataset.grip) });
+  $('#grip').value = b.dataset.grip; send('gripper', { value: parseFloat(b.dataset.grip) }, b);
 });
 $('#grip').onchange = e => send('gripper', { value: parseFloat(e.target.value) });
-$('#homeBtn').onclick = () => send('home');
-$('#clearBtn').onclick = () => send('clear_faults');
-$('#copyAB').onclick = () => send('copy_joints', { src: 'A', dst: 'B', speed: +jspd.value });
-$('#copyBA').onclick = () => send('copy_joints', { src: 'B', dst: 'A', speed: +jspd.value });
-$('#stopAll').onclick = () => { stopJog(false); send('stop', { targets: ARM_IDS }); };
-$('#estop').onclick = () => { stopJog(false); send('estop', { targets: ARM_IDS }); };
+$('#homeBtn').onclick = e => send('home', {}, e.currentTarget);
+$('#clearBtn').onclick = e => send('clear_faults', {}, e.currentTarget);
+$('#copyAB').onclick = e => send('copy_joints', { src: 'A', dst: 'B', speed: +jspd.value }, e.currentTarget);
+$('#copyBA').onclick = e => send('copy_joints', { src: 'B', dst: 'A', speed: +jspd.value }, e.currentTarget);
+$('#stopAll').onclick = () => send('stop', { targets: ARM_IDS });
+$('#estop').onclick = () => send('estop', { targets: ARM_IDS });
 $('#recBtn').onclick = () => send(state?.recording?.active ? 'record_stop' : 'record_start');
 document.addEventListener('keydown', e => {
-  if (e.code === 'Space' && e.target.tagName !== 'INPUT') { e.preventDefault(); $('#stopAll').click(); }
+  if (e.code === 'Space' && !['INPUT', 'TEXTAREA'].includes(e.target.tagName)) { e.preventDefault(); $('#stopAll').click(); }
 });
 
 // ---------- waypoints ----------
@@ -356,19 +535,18 @@ $('#seqRun').onclick = () => send('sequence_run', { loop: $('#seqLoop').checked,
 $('#seqStop').onclick = () => send('sequence_stop');
 function renderWaypoints() {
   const wps = state.waypoints, seq = state.sequence;
-  const key = JSON.stringify([wps, seq.step]);
+  const key = JSON.stringify([wps, seq.step, seq.running]);
   if (renderWaypoints.key === key) return; renderWaypoints.key = key;
   $('#seqStatus').textContent = seq.running ? `step ${seq.step + 1}/${seq.total}${seq.loop ? ' (loop)' : ''}` : '';
   $('#wpList').innerHTML = wps.length ? '' : '<p class="muted">No poses yet. Move the arms, then “Save pose”. Each pose stores both arms, so a sequence plays them in sync.</p>';
   wps.forEach((w, i) => {
     const d = document.createElement('div'); d.className = 'wp' + (seq.running && seq.step === i ? ' cur' : '');
-    const arms = Object.keys(w.joints).join('+');
-    d.innerHTML = `<span class="muted">${i + 1}</span><span class="n"></span><span class="muted">${arms}</span>
+    d.innerHTML = `<span class="muted">${i + 1}</span><span class="n"></span><span class="muted">${Object.keys(w.joints).join('+')}</span>
       <button data-x="go">Go</button><button data-x="up">↑</button><button data-x="down">↓</button><button data-x="del">✕</button>`;
     d.querySelector('.n').textContent = w.name;
     d.querySelectorAll('button').forEach(b => b.onclick = () => {
       const x = b.dataset.x;
-      if (x === 'go') send('waypoint_goto', { name: w.name, speed: +jspd.value });
+      if (x === 'go') send('waypoint_goto', { name: w.name, speed: +jspd.value }, b);
       if (x === 'up' || x === 'down') send('waypoint_move', { name: w.name, delta: x === 'up' ? -1 : 1 });
       if (x === 'del' && confirm(`Delete ${w.name}?`)) send('waypoint_delete', { name: w.name });
     });
@@ -376,49 +554,349 @@ function renderWaypoints() {
   });
 }
 
-// ---------- workspace views ----------
-function drawView(canvas, ax, ay, label, range) {
-  const dpr = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
-  if (canvas.width !== w * dpr) { canvas.width = w * dpr; canvas.height = h * dpr; }
-  const g = canvas.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
-  const s = Math.min(w, h) / (2 * range), cx = w / 2, cy = ay === 2 ? h - 20 : h / 2;
-  const P = p => [cx + p[ax] * s, cy - p[ay] * s];
-  g.strokeStyle = '#1d2530'; g.lineWidth = 1;
-  for (let r = 0.25; r <= range + 1e-6; r += 0.25) {
-    if (ay === 2) { g.beginPath(); g.moveTo(0, cy - r * s); g.lineTo(w, cy - r * s); g.stroke(); }
-    else { g.beginPath(); g.arc(cx, cy, r * s, 0, 7); g.stroke(); }
-  }
-  g.strokeStyle = '#2a3340'; g.beginPath(); g.moveTo(0, cy); g.lineTo(w, cy); g.moveTo(cx, 0); g.lineTo(cx, h); g.stroke();
-  g.fillStyle = '#8b98a8'; g.font = '11px system-ui'; g.fillText(label, 8, 14);
-  g.fillStyle = '#3d4a5c'; g.fillRect(cx - 5, cy - 5, 10, 10);
-  ARM_IDS.forEach(id => {
-    const col = getComputedStyle(document.documentElement).getPropertyValue(id === 'A' ? '--a' : '--b');
-    const t = trails[id]; if (!t.length) return;
-    g.strokeStyle = col; g.globalAlpha = .45; g.beginPath();
-    t.forEach((p, i) => { const [x, y] = P(p); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke();
-    g.globalAlpha = 1; const [x, y] = P(t[t.length - 1]);
-    g.fillStyle = col; g.beginPath(); g.arc(x, y, 6, 0, 7); g.fill();
-    g.fillStyle = '#0b0f14'; g.font = 'bold 9px system-ui'; g.fillText(id, x - 3, y + 3);
+// ---------- registry (Step 1) ----------
+$('#discoverBtn').onclick = e => send('discover', { scan: true }, e.currentTarget);
+$('#registerBtn').onclick = e => send('register', {}, e.currentTarget);
+$('#alloyBtn').onclick = e => send('registry_to_alloy', {}, e.currentTarget);
+
+function poseBox(id, pose) {
+  const [x, y, z, yaw] = pose;
+  return `<div class="posebox" data-id="${esc(id)}">
+    <label>x m<input type="number" step="0.01" value="${x}" data-k="0"></label>
+    <label>y m<input type="number" step="0.01" value="${y}" data-k="1"></label>
+    <label>z m<input type="number" step="0.01" value="${z}" data-k="2"></label>
+    <label>yaw °<input type="number" step="1" value="${yaw}" data-k="3"></label>
+    <button data-save style="align-self:flex-end">Set pose</button></div>`;
+}
+
+function robotCard(r, isNew) {
+  const ca = r.control_arch, lim = r.reach_limits, id = r.identity;
+  const st = isNew ? '<span class="chip new">discovered</span>' : `<span class="chip ${r.status === 'online' ? 'online' : 'offline'}">${esc(r.status)}</span>`;
+  const measured = !String(r.base_pose_source).startsWith('default');
+  return `<div class="card ${isNew ? 'new' : ''}">
+    <h3>${esc(r.robot_id)} ${st} ${measured ? '' : '<span class="chip warn">pose not measured</span>'}</h3>
+    <div class="ty">${esc(r.type)}</div>
+    <dl>
+      <dt>identity</dt><dd>SN ${esc(id.serial)} · fw ${esc(id.firmware)}<br>${esc(id.model_number)} · ${esc(id.mac)}</dd>
+      <dt>control_arch</dt><dd>${esc(ca.api)}<br>cmd ${esc(ca.command_channel)}<br>fb ${esc(ca.feedback_channel)}<br>link ${esc(ca.link?.medium)}${ca.link?.nat_alias ? ' (laptop NAT alias)' : ''}</dd>
+      <dt>base_pose</dt><dd>[${r.base_pose.map(v => fmt(v, 2)).join(', ')}] <span class="muted">${esc(r.base_pose_source)}</span></dd>
+      <dt>reach_limits</dt><dd>reach ${fmt(lim.max_reach_m, 3)} m · z ≥ ${fmt(lim.z_min_m, 2)} m · clearance ${fmt(lim.min_clearance_m, 2)} m<br>twist ≤ ${fmt(lim.max_twist_linear_mps, 2)} m/s, ${fmt(lim.max_twist_angular_dps, 0)} °/s</dd>
+      <dt>joints</dt><dd>${r.joints.length} revolute, torque-sensing · ${r.joints.map(j => j.actuator[0].toUpperCase()).join('')}</dd>
+      <dt>sensors</dt><dd>${r.sensors.map(s => esc(s.kind)).join(', ')}</dd>
+    </dl>
+    ${isNew ? '' : poseBox(r.robot_id, r.base_pose)}
+    <details><summary>joint table</summary><table><thead><tr><th>J</th><th>actuator</th><th>serial</th><th>max °/s</th><th>max °/s²</th></tr></thead><tbody>
+      ${r.joints.map(j => `<tr><td>J${j.index}</td><td>${esc(j.actuator)}</td><td>${esc(j.serial)}</td><td>${fmt(j.max_speed_dps, 0)}</td><td>${fmt(j.max_accel_dps2, 0)}</td></tr>`).join('')}
+    </tbody></table></details>
+    ${isNew ? '' : `<div class="row" style="margin-top:8px"><button data-unreg="${esc(r.robot_id)}">Unregister</button></div>`}
+  </div>`;
+}
+
+function sensorCard(s, isNew) {
+  const st = isNew ? '<span class="chip new">discovered</span>' : `<span class="chip ${s.status === 'online' ? 'online' : 'offline'}">${esc(s.status)}</span>`;
+  const rgb = (s.streams || []).find(c => c.socket === 'CAM_A');
+  return `<div class="card ${isNew ? 'new' : ''}">
+    <h3>${esc(s.sensor_id)} ${st}</h3>
+    <div class="ty">${esc(s.model)} · ${esc(s.type)} · ${esc(s.role)}</div>
+    <dl>
+      <dt>control_arch</dt><dd>${esc(s.control_arch.api)} · ${esc(s.control_arch.link)}</dd>
+      <dt>base_pose</dt><dd>[${s.base_pose.map(v => fmt(v, 2)).join(', ')}] <span class="muted">${esc(s.base_pose_source)}</span></dd>
+      <dt>streams</dt><dd>${(s.streams || []).map(c => `${esc(c.socket)} ${esc(c.sensor)} ${c.resolution?.join('×')}${c.hfov_deg ? ` ${c.hfov_deg}°` : ''}`).join('<br>')}</dd>
+      <dt>stereo</dt><dd>baseline ${fmt((s.stereo_baseline_m || 0) * 100, 1)} cm · IMU ${esc(s.imu || 'none')}</dd>
+      ${rgb?.intrinsics_640 ? `<dt>RGB K (640)</dt><dd>fx ${fmt(rgb.intrinsics_640[0][0])} fy ${fmt(rgb.intrinsics_640[1][1])} cx ${fmt(rgb.intrinsics_640[0][2])} cy ${fmt(rgb.intrinsics_640[1][2])}</dd>` : ''}
+    </dl>
+    ${isNew ? '' : poseBox(s.sensor_id, s.base_pose)}
+    ${isNew ? '' : `<div class="row" style="margin-top:8px"><button data-unreg="${esc(s.sensor_id)}">Unregister</button></div>`}
+  </div>`;
+}
+
+function renderRegistry() {
+  if (!reg) return;
+  const R = reg.registry, D = reg.discovery;
+  const robots = Object.values(R.robots || {}), sensors = Object.values(R.sensors || {});
+  const newRobots = (D?.robots || []).filter(r => !R.robots?.[r.robot_id]);
+  const newSensors = (D?.sensors || []).filter(s => !R.sensors?.[s.sensor_id]);
+  $('#regSub').textContent = `${robots.length} robot(s), ${sensors.length} sensor(s) registered` + (R.updated ? ` · updated ${R.updated}` : '');
+  $('#registerBtn').disabled = !D;
+  if (D) $('#discStatus').textContent = `last discovery ${D.t}: ${D.robots.length} robot(s), ${D.sensors.length} sensor(s)` +
+    (D.errors.length ? ` · ${D.errors.length} issue(s) — see events` : '');
+  // keep focus/edits: don't rebuild while the operator is typing in a pose box
+  if (document.activeElement && document.activeElement.closest?.('#regGrid')) return;
+  $('#regGrid').innerHTML =
+    robots.map(r => robotCard(r, false)).join('') + sensors.map(s => sensorCard(s, false)).join('') +
+    newRobots.map(r => robotCard(r, true)).join('') + newSensors.map(s => sensorCard(s, true)).join('') ||
+    '<p class="muted">Nothing registered yet — press “Discover devices”.</p>';
+  $('#regGrid').querySelectorAll('.posebox').forEach(box => box.querySelector('[data-save]').onclick = e => {
+    const pose = [...box.querySelectorAll('input')].map(i => parseFloat(i.value));
+    if (pose.some(Number.isNaN)) return toast('Pose needs four numbers');
+    send('set_pose', { id: box.dataset.id, pose }, e.currentTarget);
   });
+  $('#regGrid').querySelectorAll('[data-unreg]').forEach(b => b.onclick = () => {
+    if (confirm(`Unregister ${b.dataset.unreg}?`)) send('unregister', { id: b.dataset.unreg });
+  });
+}
+
+// ---------- live camera ----------
+let camView = 'rgb', camOk = false, camPick = null;
+const camImg = $('#camImg'), camPh = $('#camPh');
+const camBase = () => `${location.protocol}//${location.hostname}:${state?.camera?.port || 8001}`;
+function setStream() {
+  if (camOk) { camImg.src = `${camBase()}/stream.mjpg?view=${camView}&t=${Date.now()}`; camPh.style.display = 'none'; }
+  else { camImg.removeAttribute('src'); camPh.style.display = 'flex'; }
+}
+camImg.onerror = () => { if (camOk) setTimeout(setStream, 1000); };
+seg('#camView', v => { camView = v; setStream(); });
+$('#camToggle').onclick = e => send(state?.camera?.up ? 'camera_stop' : 'camera_start', {}, e.currentTarget);
+$('#camWrap').addEventListener('click', async e => {
+  if (!camOk) return;
+  const r = e.currentTarget.getBoundingClientRect();
+  const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+  const u = fx * 640, v = fy * 360;
+  camPick = { fx, fy, t: performance.now(), ok: null };
+  if ($('#calMode').checked) send('calib_add', { arm: calArm, point: calPoint, u: +u.toFixed(1), v: +v.toFixed(1) });
+  try {
+    const d = await (await fetch(`${camBase()}/depth?u=${u.toFixed(1)}&v=${v.toFixed(1)}`)).json();
+    camPick.ok = d.ok;
+    $('#camPick').textContent = d.ok
+      ? `pixel (${u.toFixed(0)}, ${v.toFixed(0)}) · depth ${d.z.toFixed(3)} m · camera xyz [${d.xyz_cam.map(c => c.toFixed(3)).join(', ')}] m`
+      : `pixel (${u.toFixed(0)}, ${v.toFixed(0)}) · ${d.error}`;
+  } catch (err) { $('#camPick').textContent = 'depth query failed: ' + err; }
+});
+function renderCamera() {
+  const c = state.camera || {};
+  const ok = !!(c.up && c.ok);
+  if (ok !== camOk) { camOk = ok; setStream(); }
+  const tb = $('#camToggle');
+  tb.textContent = c.up ? 'Stop camera' : (c.managed ? 'Starting…' : 'Start camera');
+  tb.classList.toggle('btn-primary', !c.up);
+  $('#camStat').textContent = c.up ? (c.ok ? `${c.fps ?? '–'} fps` : (c.error ? 'error: ' + c.error.slice(0, 80) : 'waiting for frames…')) : '';
+  const cam = Object.values(reg?.registry?.sensors || {})[0];
+  $('#camSub').textContent = cam ? `${cam.model} · ${cam.sensor_id}` : 'OAK-D Lite';
+  if (!ok) camPh.textContent = c.managed || c.up ? 'Starting camera… (takes a few seconds)' : 'Camera off. Press “Start camera”.';
+}
+function drawCamMark() {
+  const cv = $('#camMark'), dpr = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+  const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  // calibration points already collected (per arm colour)
+  const cal = state?.calib?.points || {};
+  ARM_IDS.forEach(id => (cal[id] || []).forEach(([u, v, pt], i) => {
+    const x = u / 640 * w, y = v / 360 * h;
+    g.fillStyle = css(id === 'A' ? '--a' : '--b'); g.beginPath(); g.arc(x, y, 4, 0, 7); g.fill();
+    g.font = '10px system-ui'; g.fillText(`${id}${i + 1} ${pt || ''}`, x + 6, y - 4);
+  }));
+  if (!camPick || !camOk) return;
+  const age = (performance.now() - camPick.t) / 1000; if (age > 6) return;
+  const x = camPick.fx * w, y = camPick.fy * h;
+  g.globalAlpha = Math.max(0, 1 - age / 6);
+  g.strokeStyle = camPick.ok === false ? css('--bad') : '#fff'; g.lineWidth = 2;
+  g.beginPath(); g.arc(x, y, 9, 0, 7); g.moveTo(x - 15, y); g.lineTo(x - 4, y); g.moveTo(x + 4, y); g.lineTo(x + 15, y);
+  g.moveTo(x, y - 15); g.lineTo(x, y - 4); g.moveTo(x, y + 4); g.lineTo(x, y + 15); g.stroke(); g.globalAlpha = 1;
+}
+
+// ---------- MuJoCo twin ----------
+const twImg = $('#twImg'), twPh = $('#twPh');
+const twBase = () => `${location.protocol}//${location.hostname}:${state?.twin?.port || 8002}`;
+let twOk = false;
+function twPost(path, body) {
+  return fetch(twBase() + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => {});
+}
+function twStream() {
+  if (twOk) { twImg.src = `${twBase()}/stream.mjpg?t=${Date.now()}`; twPh.style.display = 'none'; }
+  else { twImg.removeAttribute('src'); twPh.style.display = 'flex'; }
+}
+twImg.onerror = () => { if (twOk) setTimeout(twStream, 1000); };
+seg('#twView', v => twPost('/view', { preset: v }));
+['twCloud', 'twObjects', 'twReach', 'twClear'].forEach(id => $('#' + id).onchange = () =>
+  twPost('/options', { cloud: $('#twCloud').checked, objects: $('#twObjects').checked, reach: $('#twReach').checked, clearance: $('#twClear').checked }));
+$('#twToggle').onclick = e => { send('twin_stop'); setTimeout(() => send('twin_start', {}, e.currentTarget), 1500); };
+{ // orbit / pan / zoom by dragging on the rendered image; a click without drag picks a goal
+  let drag = null, acc = { daz: 0, del: 0, pan: [0, 0] }, pending = false;
+  const flush = () => {
+    if (pending) return; pending = true;
+    requestAnimationFrame(async () => {
+      const body = { daz: acc.daz, del: acc.del, pan: acc.pan }; acc = { daz: 0, del: 0, pan: [0, 0] };
+      await twPost('/view', body); pending = false;
+    });
+  };
+  twImg.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, pan: e.shiftKey || e.button === 2 }; twImg.setPointerCapture(e.pointerId); });
+  twImg.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+    if (drag.pan) { const r = twImg.clientWidth; acc.pan = [acc.pan[0] + dx / r, acc.pan[1] + dy / r]; }
+    else { acc.daz -= dx * 0.4; acc.del -= dy * 0.3; }
+    flush();
+  });
+  twImg.addEventListener('pointerup', async e => {
+    const d = drag; drag = null;
+    if (!d || Math.hypot(e.clientX - d.x0, e.clientY - d.y0) > 4) return;
+    // map the click into the rendered 16:9 frame (object-fit: contain may letterbox it)
+    const r = twImg.getBoundingClientRect(), ar = 16 / 9;
+    let w = r.width, h = r.height, ox = 0, oy = 0;
+    if (w / h > ar) { w = h * ar; ox = (r.width - w) / 2; } else { h = w / ar; oy = (r.height - h) / 2; }
+    const x = (e.clientX - r.left - ox) / w, y = (e.clientY - r.top - oy) / h;
+    if (x < 0 || x > 1 || y < 0 || y > 1) return;
+    try {
+      const p = await (await fetch(`${twBase()}/pick?x=${x.toFixed(4)}&y=${y.toFixed(4)}`)).json();
+      if (!p.ok) return toast(p.error || 'nothing there');
+      ['gx', 'gy', 'gz'].forEach((id, i) => $('#' + id).value = p.xyz[i].toFixed(3));
+      send('goal', { xyz: p.xyz });
+    } catch (err) { toast('pick failed: ' + err); }
+  });
+  twImg.addEventListener('contextmenu', e => e.preventDefault());
+  twImg.addEventListener('wheel', e => { e.preventDefault(); twPost('/view', { zoom: Math.sign(e.deltaY) * 0.12 }); }, { passive: false });
+}
+$('#goalBtn').onclick = e => send('goal', { xyz: ['gx', 'gy', 'gz'].map(id => parseFloat($('#' + id).value)) }, e.currentTarget);
+$('#goalClr').onclick = () => send('goal', { clear: true });
+function renderTwin() {
+  const t = state.twin || {};
+  const ok = !!(t.up && t.ok);
+  if (ok !== twOk) { twOk = ok; twStream(); }
+  if (!ok) twPh.textContent = t.managed || t.up ? 'Starting MuJoCo twin…' : 'MuJoCo twin is not running — press “Restart twin” (see webui/twin.log).';
+  const reg = reg_robots();
+  const measured = reg.filter(r => /calibration|auto/.test(String(r.base_pose_source || ''))).length;
+  const d = state.safety.tool_distance, c = state.safety.min_clearance;
+  $('#twinHud').innerHTML = [
+    `<b>${t.calibrated ? 'camera calibrated' : 'camera NOT calibrated (guessed pose)'}</b>`,
+    `base poses: ${measured}/${reg.length || 2} measured`,
+    `tool gap: ${d == null ? '–' : d.toFixed(3) + ' m'}${d != null && d < c ? ' ⚠' : ''}`,
+    `arm mesh gap: ${t.min_arm_gap_m == null ? '> 0.5 m' : (t.min_arm_gap_m * 100).toFixed(1) + ' cm'}${t.pair ? ` <span class="muted">(${esc(t.pair.join(' ↔ '))})</span>` : ''}`,
+    `cloud ${t.cloud_points ?? 0} pts · ${t.objects ?? 0} objects · ${t.fps ?? 0} fps`,
+  ].join('<br>');
+  const g = state.goal;
+  $('#twGoal').textContent = g ? `goal [${g.xyz.map(v => v.toFixed(3)).join(', ')}] m → ${g.winner ? 'Arm ' + g.winner : 'no arm'} · ${g.reason}`
+    : 'Click in the twin (or type x y z) to ask which arm should take a target.';
+}
+const reg_robots = () => Object.values(reg?.registry?.robots || {});
+
+// ---------- calibration controls ----------
+let calArm = 'A', calPoint = 'tool';
+seg('#calArm', v => calArm = v);
+seg('#calPoint', v => calPoint = v);
+$('#calUndo').onclick = e => send('calib_undo', { arm: calArm }, e.currentTarget);
+$('#calClear').onclick = e => { if (confirm(`Clear Arm ${calArm} calibration points?`)) send('calib_clear', { arm: calArm }, e.currentTarget); };
+$('#calSolve').onclick = e => send('calib_solve', {}, e.currentTarget);
+function renderCalib() {
+  const c = state.calib; if (!c) return;
+  $('#calCounts').textContent = `points: A ${c.counts.A} · B ${c.counts.B}`;
+  const r = c.result;
+  if (r) {
+    const key = JSON.stringify(r);
+    if (renderCalib.key !== key) {
+      renderCalib.key = key;
+      $('#calResult').textContent = `${r.mode} · ` + Object.entries(r.arms).map(([k, a]) =>
+        `Arm ${k}: base [${a.base_pose.join(', ')}] rms ${(a.rms_m * 1000).toFixed(0)} mm, tilt ${a.tilt_deg}°`).join(' · ') +
+        ` · camera at [${r.camera.position.join(', ')}] yaw ${r.camera.yaw_deg}° pitch ${r.camera.pitch_deg}°`;
+    }
+  }
+}
+
+// ---------- workspace views (shared frame) ----------
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+function setupCanvas(canvas) {
+  const dpr = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+  const g = canvas.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  return [g, w, h];
+}
+function drawTop(canvas) {
+  const [g, w, h] = setupCanvas(canvas);
+  const range = 1.4, s = Math.min(w / (2 * range), h / (1.6 * range)), cx = w / 2, cy = h / 2;
+  const P = p => [cx + p[0] * s, cy - p[1] * s];
+  g.strokeStyle = '#1d2530'; g.lineWidth = 1;
+  for (let v = -2; v <= 2; v += 0.25) {
+    g.beginPath(); g.moveTo(cx + v * s, 0); g.lineTo(cx + v * s, h); g.stroke();
+    g.beginPath(); g.moveTo(0, cy + v * s); g.lineTo(w, cy + v * s); g.stroke();
+  }
+  g.fillStyle = css('--muted'); g.font = '11px system-ui'; g.fillText('Top view · x →, y ↑ · grid 25 cm', 8, 14);
+  if (!state) return;
+  ARM_IDS.forEach(id => {
+    const a = state.arms[id], col = css(id === 'A' ? '--a' : '--b');
+    const [bx, by, , yaw] = a.base_pose, [px, py] = P([bx, by]);
+    g.strokeStyle = col; g.globalAlpha = .18; g.setLineDash([4, 4]);
+    g.beginPath(); g.arc(px, py, a.limits.max_reach_m * s, 0, 7); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+    g.fillStyle = col; g.fillRect(px - 7, py - 7, 14, 14);
+    const yr = yaw * Math.PI / 180; g.strokeStyle = col; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(px, py); g.lineTo(px + Math.cos(yr) * 24, py - Math.sin(yr) * 24); g.stroke(); g.lineWidth = 1;
+    g.fillStyle = '#0b0f14'; g.font = 'bold 10px system-ui'; g.fillText(id, px - 3, py + 4);
+  });
+  // camera(s)
+  Object.values(reg?.registry?.sensors || {}).forEach(sn => {
+    const [x, y, , yaw] = sn.base_pose, [px, py] = P([x, y]), yr = yaw * Math.PI / 180, col = css('--cam');
+    g.fillStyle = col; g.beginPath(); g.moveTo(px + Math.cos(yr) * 12, py - Math.sin(yr) * 12);
+    g.lineTo(px + Math.cos(yr + 2.4) * 9, py - Math.sin(yr + 2.4) * 9); g.lineTo(px + Math.cos(yr - 2.4) * 9, py - Math.sin(yr - 2.4) * 9); g.fill();
+    g.font = '10px system-ui'; g.fillText('cam', px + 10, py + 12);
+  });
+  drawTools(g, P);
+}
+function drawSide(canvas) {
+  const [g, w, h] = setupCanvas(canvas);
+  const range = 1.4, s = Math.min(w / (2 * range), (h - 30) / 1.3), cx = w / 2, cy = h - 22;
+  const P = p => [cx + p[0] * s, cy - p[2] * s];
+  g.strokeStyle = '#1d2530';
+  for (let v = 0; v <= 1.5; v += 0.25) { g.beginPath(); g.moveTo(0, cy - v * s); g.lineTo(w, cy - v * s); g.stroke(); }
+  g.strokeStyle = '#3d4a5c'; g.beginPath(); g.moveTo(0, cy); g.lineTo(w, cy); g.stroke();
+  g.fillStyle = css('--muted'); g.font = '11px system-ui'; g.fillText('Side view · x →, z ↑', 8, 14);
+  if (!state) return;
+  ARM_IDS.forEach(id => {
+    const a = state.arms[id], col = css(id === 'A' ? '--a' : '--b'), [px, py] = P(a.base_pose);
+    g.fillStyle = col; g.fillRect(px - 7, py - 4, 14, 8);
+    const zmin = P([0, 0, a.base_pose[2] + a.limits.z_min_m])[1];
+    g.strokeStyle = col; g.globalAlpha = .3; g.setLineDash([3, 3]); g.beginPath(); g.moveTo(px - 60, zmin); g.lineTo(px + 60, zmin); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+  });
+  drawTools(g, P);
+}
+function drawTools(g, P) {
+  ARM_IDS.forEach(id => {
+    const a = state.arms[id], col = css(id === 'A' ? '--a' : '--b'), t = trails[id];
+    if (t.length) {
+      g.strokeStyle = col; g.globalAlpha = .4; g.beginPath();
+      t.forEach((p, i) => { const [x, y] = P(p); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke(); g.globalAlpha = 1;
+    }
+    if (a.pending_world) {
+      const [x, y] = P(a.pending_world); g.strokeStyle = col; g.beginPath(); g.arc(x, y, 7, 0, 7); g.stroke();
+      g.beginPath(); g.moveTo(x - 10, y); g.lineTo(x + 10, y); g.moveTo(x, y - 10); g.lineTo(x, y + 10); g.stroke();
+    }
+    if (a.world_tool) {
+      const [x, y] = P(a.world_tool); g.fillStyle = col; g.beginPath(); g.arc(x, y, 6, 0, 7); g.fill();
+      if (state.safety.min_clearance) { g.strokeStyle = col; g.globalAlpha = .25; g.beginPath(); g.arc(x, y, state.safety.min_clearance / 2 * (P([1, 0, 0])[0] - P([0, 0, 0])[0]), 0, 7); g.stroke(); g.globalAlpha = 1; }
+    }
+  });
+  const A = state.arms.A.world_tool, B = state.arms.B.world_tool;
+  if (A && B) {
+    const d = state.safety.tool_distance, bad = d < state.safety.min_clearance;
+    const [x1, y1] = P(A), [x2, y2] = P(B);
+    g.strokeStyle = bad ? css('--bad') : '#3d4a5c'; g.setLineDash([2, 4]); g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); g.setLineDash([]);
+    g.fillStyle = bad ? css('--bad') : css('--muted'); g.font = '11px ui-monospace, monospace'; g.fillText(d.toFixed(2) + ' m', (x1 + x2) / 2 + 4, (y1 + y2) / 2 - 4);
+  }
 }
 
 // ---------- main render ----------
 function render() {
   ARM_IDS.forEach(id => renderArm(id, state.arms[id]));
   const n = state.arms.A.n_joints || state.arms.B.n_joints; if (n) buildJointJog(n);
+  const src = state.arms[target[0]];
+  if (src?.fb) src.fb.joints.forEach((j, i) => { if (jointVals[i]) jointVals[i].textContent = fmt(wrap180(j.pos)) + '°'; });
   renderWaypoints();
+  renderCamera();
+  renderTwin();
+  renderCalib();
   const rec = state.recording; $('#recBtn').classList.toggle('on', rec.active);
   $('#recBtn').textContent = rec.active ? `■ Recording (${rec.rows})` : '● Record';
+  const d = state.safety.tool_distance, hc = $('#clearHdr');
+  hc.textContent = d == null ? 'clearance –' : `clearance ${d.toFixed(2)} m`;
+  hc.className = 'clearance ' + (d == null ? '' : d < state.safety.min_clearance ? 'bad' : 'ok');
+  const db = $('#discoverBtn');
+  db.disabled = state.discovering; db.innerHTML = state.discovering ? '<span class="spin"></span> Discovering…' : 'Discover devices';
   const key = JSON.stringify(state.events.map(e => e.t));
   if (render.logKey !== key) {
     render.logKey = key;
     $('#log').innerHTML = state.events.map(e =>
-      `<div class="${e.level}">${new Date(e.t * 1000).toLocaleTimeString()}  ${e.msg.replace(/</g, '&lt;')}</div>`).join('');
+      `<div class="${e.level}">${new Date(e.t * 1000).toLocaleTimeString()}  ${esc(e.msg)}</div>`).join('');
   }
 }
 function frameLoop() {
-  drawView($('#topView'), 0, 1, 'Top (X→, Y↑)', 1.0);
-  drawView($('#sideView'), 0, 2, 'Side (X→, Z↑)', 1.1);
+  drawTop($('#topView')); drawSide($('#sideView')); drawCamMark();
   requestAnimationFrame(frameLoop);
 }
 

@@ -7,22 +7,33 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
+import subprocess
 import threading
 import time
+import urllib.request
 from collections import deque
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
+from . import calib as calibmod
+from . import kinematics
 from .arm import Arm
+from .registry import DEFAULT_LIMITS, DEFAULT_POSES, NARP_PY, ROOT, Registry
 
 HERE = Path(__file__).parent
 WAYPOINTS_FILE = HERE / "waypoints.json"
 RECORD_DIR = HERE / "recordings"
-POLL_HZ = 40
-BROADCAST_HZ = 15
+POLL_HZ = 100
+BROADCAST_HZ = 30
+CAM_PORT = int(os.environ.get("CAM_PORT", "8001"))
+SIM_PORT = int(os.environ.get("SIM_PORT", "8002"))
+MAX_STEP_M = 0.20     # largest single Cartesian step the console accepts
+MAX_STEP_DEG = 45.0   # largest single rotation / joint step
 
 ARMS: dict[str, Arm] = {
     "A": Arm("Arm A", os.environ.get("ARM_A_IP", "192.168.1.10")),
@@ -30,13 +41,170 @@ ARMS: dict[str, Arm] = {
 }
 
 app = FastAPI(title="Kinova Dual Console")
+app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 clients: set[WebSocket] = set()
 events: deque = deque(maxlen=60)
 stop_threads = threading.Event()
+registry = Registry()
+registry_version = 0
+pending: dict[str, list[float]] = {}  # slot -> predicted tool xyz (arm base frame) of the running move
+
+
+# ---------------- managed services in the Python 3.12 env (camera, MuJoCo twin) ----------------
+class ServiceProc:
+    def __init__(self, name: str, module: str, port: int, log_name: str) -> None:
+        self.name, self.module, self.port, self.log_name = name, module, port, log_name
+        self.proc: subprocess.Popen | None = None
+        self.health: dict = {}
+        self.lock = threading.Lock()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def url(self, path: str) -> str:
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    def get(self, path: str, timeout: float = 0.5) -> dict | None:
+        try:
+            with urllib.request.urlopen(self.url(path), timeout=timeout) as r:
+                return json.loads(r.read())
+        except Exception:
+            return None
+
+    def running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self) -> None:
+        with self.lock:
+            if self.running() or self.get("/health"):
+                return
+            logf = open(HERE / self.log_name, "w")
+            self.proc = subprocess.Popen([NARP_PY, "-m", self.module, "--port", str(self.port)],
+                                         cwd=ROOT, stdout=logf, stderr=subprocess.STDOUT)
+
+    def stop(self) -> None:
+        with self.lock:
+            if not self.running():
+                return
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            self.proc = None
+            self.health = {}
+
+    def _watch(self) -> None:
+        while True:
+            self.health = self.get("/health") or {}
+            time.sleep(0.5)
+
+    def status(self) -> dict:
+        h = self.health
+        return {"port": self.port, "managed": self.running(), "up": bool(h), "ok": bool(h.get("ok")),
+                "fps": h.get("fps"), "error": h.get("error")}
+
+
+camera = ServiceProc("camera", "narp.camera_server", CAM_PORT, "camera.log")
+twin = ServiceProc("twin", "narp.mujoco_twin", SIM_PORT, "twin.log")
+goal: dict | None = None  # last goal sent to the arbiter
+
+# camera <-> arm calibration samples: slot -> [{"cam": xyz, "base": xyz, "uv": [u, v], "t": ...}]
+calib_pairs: dict[str, list[dict]] = {"A": [], "B": []}
+calib_result: dict | None = None
 
 
 def log(msg: str, level: str = "info") -> None:
     events.appendleft({"t": time.time(), "msg": msg, "level": level})
+
+
+def bump_registry() -> None:
+    global registry_version
+    registry_version += 1
+
+
+# ---------------- shared frame + safety ----------------
+def base_pose(slot: str) -> list[float]:
+    r = registry.robot_for_slot(slot)
+    return r["base_pose"] if r else DEFAULT_POSES[slot]
+
+
+def limits(slot: str) -> dict:
+    r = registry.robot_for_slot(slot)
+    return {**DEFAULT_LIMITS, **(r["reach_limits"] if r else {})}
+
+
+def to_world(slot: str, p: list[float]) -> list[float]:
+    x, y, z, yaw = base_pose(slot)
+    c, s = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+    return [x + c * p[0] - s * p[1], y + s * p[0] + c * p[1], z + p[2]]
+
+
+def tool_xyz(slot: str) -> list[float] | None:
+    a = ARMS[slot]
+    return a.last_feedback["tool"][:3] if a.connected and a.last_feedback else None
+
+
+def tool_distance() -> float | None:
+    pa, pb = tool_xyz("A"), tool_xyz("B")
+    if pa is None or pb is None:
+        return None
+    return math.dist(to_world("A", pa), to_world("B", pb))
+
+
+def check_targets(targets: dict[str, list[float]]) -> None:
+    """targets: slot -> predicted tool xyz in that arm's base frame. Raises ValueError if unsafe."""
+    for slot, p in targets.items():
+        lim = limits(slot)
+        if p[2] < lim["z_min_m"]:
+            raise ValueError(f"{ARMS[slot].name}: target z {p[2]:.3f} m is below the floor limit {lim['z_min_m']:.2f} m")
+        if math.hypot(p[0], p[1], p[2] - lim.get("shoulder_height_m", 0.243)) > lim["max_reach_m"]:
+            raise ValueError(f"{ARMS[slot].name}: target is beyond reach ({lim['max_reach_m']:.2f} m)")
+    # tool-to-tool clearance in the shared frame (needs both arms online)
+    if not all(ARMS[s].connected and ARMS[s].last_feedback for s in ARMS):
+        return
+    clear = max(limits(s)["min_clearance_m"] for s in ARMS)
+    now = {s: to_world(s, tool_xyz(s)) for s in ARMS}
+    d_now = math.dist(now["A"], now["B"])
+
+    def candidates(s: str) -> list[list[float]]:
+        if s in targets:
+            return [to_world(s, targets[s])]
+        out = [now[s]]
+        if ARMS[s].action_running and s in pending:
+            out.append(to_world(s, pending[s]))
+        return out
+
+    for pa in candidates("A"):
+        for pb in candidates("B"):
+            d = math.dist(pa, pb)
+            if d < clear and d < d_now - 1e-4:
+                raise ValueError(f"blocked: tools would come within {d:.2f} m (min clearance {clear:.2f} m)")
+
+
+def arbitrate(xyz: list[float]) -> dict:
+    """Which arm should take a goal? Candidates = arms whose envelope contains it (reach from the shoulder,
+    above the floor limit); winner = the nearer base (rule from the MuJoCo demo's arbiter)."""
+    cands, dists = [], {}
+    for slot in ARMS:
+        bx, by, bz, _ = base_pose(slot)
+        lim = limits(slot)
+        r = math.dist(xyz, [bx, by, bz + lim.get("shoulder_height_m", 0.243)])
+        dists[slot] = math.hypot(xyz[0] - bx, xyz[1] - by)
+        if r <= lim["max_reach_m"] and xyz[2] >= bz + lim["z_min_m"]:
+            cands.append(slot)
+    if not cands:
+        winner, reason = None, "outside both arms' reach"
+    elif len(cands) == 1:
+        winner, reason = cands[0], f"only Arm {cands[0]} can reach it"
+    else:
+        winner = min(cands, key=lambda k: dists[k])
+        other = next(k for k in cands if k != winner)
+        reason = f"both can reach; Arm {winner} is nearer ({dists[winner]:.2f} m vs {dists[other]:.2f} m)"
+    return {"xyz": [round(float(v), 4) for v in xyz], "winner": winner, "candidates": cands, "reason": reason,
+            "t": time.time()}
+
+
+def commit_pending(targets: dict[str, list[float]]) -> None:
+    pending.update(targets)
 
 
 # ---------------- waypoints ----------------
@@ -64,7 +232,7 @@ class Recorder:
 
     def start(self) -> str:
         with self.lock:
-            self.stop()
+            self._close()
             RECORD_DIR.mkdir(exist_ok=True)
             self.path = RECORD_DIR / time.strftime("run_%Y%m%d_%H%M%S.jsonl")
             self.fh = self.path.open("w")
@@ -76,20 +244,71 @@ class Recorder:
             return
         with self.lock:
             if self.fh:
-                self.fh.write(json.dumps({"arm": arm_id, "ip": ARMS[arm_id].ip, **fb}) + "\n")
+                row = {"arm": arm_id, "ip": ARMS[arm_id].ip, **fb}
+                if arm_id in pending and ARMS[arm_id].action_running:
+                    row["cmd_tool"] = pending[arm_id]
+                self.fh.write(json.dumps(row) + "\n")
                 self.rows += 1
 
-    def stop(self) -> None:
+    def _close(self) -> None:
         if self.fh:
             self.fh.close()
             self.fh = None
 
+    def stop(self) -> None:
+        with self.lock:
+            self._close()
+
     def status(self) -> dict:
-        return {"active": self.fh is not None, "file": self.path.name if self.path else None,
-                "rows": self.rows}
+        return {"active": self.fh is not None, "file": self.path.name if self.path else None, "rows": self.rows}
 
 
 recorder = Recorder()
+
+
+# ---------------- fan-out helpers ----------------
+def connected_arms(ids) -> list[tuple[str, Arm]]:
+    out = []
+    for i in ids:
+        arm = ARMS.get(i)
+        if arm is None:
+            raise ValueError(f"unknown arm {i}")
+        if not arm.connected:
+            raise RuntimeError(f"{arm.name} is not connected")
+        out.append((i, arm))
+    return out
+
+
+def fan_out(fn, ids) -> None:
+    """Run fn(arm_id, arm) on every target arm at the same time."""
+    targets = connected_arms(ids)
+    if len(targets) == 1:
+        fn(*targets[0])
+        return
+    errs: list[str] = []
+    threads = []
+    for i, a in targets:
+        def work(i=i, a=a):
+            try:
+                fn(i, a)
+            except Exception as e:
+                errs.append(f"{a.name}: {e}")
+        t = threading.Thread(target=work)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    if errs:
+        raise RuntimeError("; ".join(errs))
+
+
+def joint_targets(plans: dict[str, list[float]], speed: float) -> None:
+    """Safety-check joint-space targets with the (exact, verified) local Gen3 lite FK, then execute together."""
+    connected_arms(list(plans))
+    xyz = {i: kinematics.frames(plans[i])["tool"][:3, 3].tolist() for i in plans}
+    check_targets(xyz)
+    fan_out(lambda i, a: a.move_joints(plans[i], speed), list(plans))
+    commit_pending(xyz)
 
 
 # ---------------- sequence runner ----------------
@@ -131,48 +350,12 @@ class Sequencer:
 sequencer = Sequencer()
 
 
-def connected_arms(ids) -> list[tuple[str, Arm]]:
-    out = []
-    for i in ids:
-        arm = ARMS.get(i)
-        if arm is None:
-            raise ValueError(f"unknown arm {i}")
-        if not arm.connected:
-            raise RuntimeError(f"{arm.name} is not connected")
-        out.append((i, arm))
-    return out
-
-
-def fan_out(fn, ids) -> None:
-    """Run fn(arm_id, arm) on every target arm at the same time."""
-    targets = connected_arms(ids)
-    errs: list[str] = []
-    threads = []
-    for i, a in targets:
-        def work(i=i, a=a):
-            try:
-                fn(i, a)
-            except Exception as e:
-                errs.append(f"{a.name}: {e}")
-        t = threading.Thread(target=work)
-        t.start()
-        threads.append(t)
-    for t in threads:
-        t.join()
-    if errs:
-        raise RuntimeError("; ".join(errs))
-
-
 def goto_waypoint(name: str, speed: float, wait: bool, abort: threading.Event | None = None) -> None:
     wp = next((w for w in waypoints if w["name"] == name), None)
     if wp is None:
         raise ValueError(f"no waypoint {name}")
     ids = [i for i in wp["joints"] if i in ARMS]
-
-    def go(i, a):
-        a.move_joints(wp["joints"][i], speed)
-
-    fan_out(go, ids)
+    joint_targets({i: wp["joints"][i] for i in ids}, speed)
     if wait:
         for i in ids:
             while not ARMS[i].wait_action(0.2):
@@ -205,6 +388,8 @@ def arm_loop(arm_id: str, arm: Arm) -> None:
         try:
             fb = arm.poll()
             recorder.write(arm_id, fb)
+            if not arm.action_running:
+                pending.pop(arm_id, None)
         except Exception as e:
             log(f"{arm.name} lost: {e}", "error")
             arm.error = str(e)
@@ -218,12 +403,18 @@ async def startup() -> None:
     for i, a in ARMS.items():
         threading.Thread(target=arm_loop, args=(i, a), daemon=True).start()
     asyncio.create_task(broadcaster())
+    if os.environ.get("NARP_TWIN", "1") != "0":
+        threading.Thread(target=twin.start, daemon=True).start()  # MuJoCo twin renders only while watched
 
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
+    # Kortex router threads are non-daemon and can keep the process alive; force exit after cleanup.
+    threading.Timer(3.0, lambda: os._exit(0)).start()
     stop_threads.set()
     recorder.stop()
+    camera.stop()
+    twin.stop()
     for a in ARMS.values():
         try:
             if a.connected:
@@ -234,28 +425,52 @@ async def shutdown() -> None:
 
 
 def snapshot() -> dict:
+    d = tool_distance()
     return {
         "type": "state",
         "arms": {
             i: {"name": a.name, "ip": a.ip, "connected": a.connected, "error": a.error,
-                "n_joints": a.n_joints, "fb": a.last_feedback if a.connected else None}
+                "n_joints": a.n_joints, "fb": a.last_feedback if a.connected else None,
+                "world_tool": to_world(i, a.last_feedback["tool"][:3]) if a.connected and a.last_feedback else None,
+                "pending_world": to_world(i, pending[i]) if i in pending else None,
+                "base_pose": base_pose(i), "limits": limits(i)}
             for i, a in ARMS.items()
         },
+        "safety": {"tool_distance": d, "min_clearance": max(limits(s)["min_clearance_m"] for s in ARMS)},
         "events": list(events)[:25],
         "waypoints": waypoints,
         "sequence": sequencer.status,
         "recording": recorder.status(),
+        "registry_version": registry_version,
+        "discovering": registry.discovering,
+        "camera": camera.status(),
+        "twin": {**twin.status(), **{k: twin.health.get(k) for k in
+                 ("min_arm_gap_m", "pair", "calibrated", "cloud_points", "objects", "options", "console")}},
+        "goal": goal,
+        "calib": {"counts": {k: len(v) for k, v in calib_pairs.items()},
+                  "points": {k: [p["uv"] + [p.get("point", "tool")] for p in v] for k, v in calib_pairs.items()},
+                  "result": calib_result},
     }
 
 
+def registry_msg() -> dict:
+    return {"type": "registry", "version": registry_version, "registry": registry.data,
+            "discovery": registry.discovery}
+
+
 async def broadcaster() -> None:
+    sent_version = -1
     while True:
         if clients:
-            msg = json.dumps(snapshot())
+            msgs = [json.dumps(snapshot())]
+            if sent_version != registry_version:
+                msgs.insert(0, json.dumps(registry_msg()))
+                sent_version = registry_version
             dead = []
             for ws in list(clients):
                 try:
-                    await ws.send_text(msg)
+                    for m in msgs:
+                        await ws.send_text(m)
                 except Exception:
                     dead.append(ws)
             for ws in dead:
@@ -289,33 +504,52 @@ def handle(cmd: dict) -> str | None:
     if c == "gripper":
         fan_out(lambda i, a: a.gripper(cmd["value"]), ids)
         return None
-    if c == "jog_twist":
+
+    # ---- press-to-step moves (safety-checked) ----
+    if c == "step_pose":
         mirror = cmd.get("mirror") and len(ids) > 1
-        lin, ang = cmd.get("lin", [0, 0, 0]), cmd.get("ang", [0, 0, 0])
-
-        def jog(i, a):
+        dlin = [float(v) for v in cmd.get("lin", [0, 0, 0])]
+        dang = [float(v) for v in cmd.get("ang", [0, 0, 0])]
+        if math.hypot(*dlin) > MAX_STEP_M + 1e-9:
+            raise ValueError(f"step {math.hypot(*dlin) * 100:.1f} cm exceeds the {MAX_STEP_M * 100:.0f} cm limit")
+        if max(abs(v) for v in dang) > MAX_STEP_DEG + 1e-9:
+            raise ValueError(f"rotation step exceeds the {MAX_STEP_DEG:.0f}° limit")
+        frame = cmd.get("frame", "base")
+        plans = {}
+        for i, a in connected_arms(ids):
             if mirror and i == ids[-1]:
-                a.jog_twist([v * m for v, m in zip(lin, MIRROR["lin"])],
-                            [v * m for v, m in zip(ang, MIRROR["ang"])], cmd.get("frame", "base"))
+                dl = [v * m for v, m in zip(dlin, MIRROR["lin"])]
+                da = [v * m for v, m in zip(dang, MIRROR["ang"])]
             else:
-                a.jog_twist(lin, ang, cmd.get("frame", "base"))
+                dl, da = dlin, dang
+            plans[i] = a.plan_step_pose(dl, da, frame)
+        check_targets({i: p[:3] for i, p in plans.items()})
+        lin_speed, ang_speed = float(cmd.get("lin_speed", 0.1)), float(cmd.get("ang_speed", 20))
+        fan_out(lambda i, a: a.move_pose(plans[i], lin_speed, ang_speed), list(plans))
+        commit_pending({i: p[:3] for i, p in plans.items()})
+        return None
+    if c == "step_joint":
+        j, delta = int(cmd["joint"]), float(cmd["delta"])
+        if abs(delta) > MAX_STEP_DEG + 1e-9:
+            raise ValueError(f"joint step exceeds the {MAX_STEP_DEG:.0f}° limit")
+        plans = {i: a.plan_step_joint(j, delta) for i, a in connected_arms(ids)}
+        joint_targets(plans, float(cmd.get("speed", 20)))
+        return None
 
-        fan_out(jog, ids)
-        return None
-    if c == "jog_joint":
-        fan_out(lambda i, a: a.jog_joint(int(cmd["joint"]), float(cmd["speed"])), ids)
-        return None
     if c == "move_joints":
-        fan_out(lambda i, a: a.move_joints(cmd["angles"], cmd.get("speed", 20)), ids)
+        joint_targets({i: cmd["angles"] for i, _ in connected_arms(ids)}, cmd.get("speed", 20))
         return "moving joints"
     if c == "move_pose":
+        check_targets({i: cmd["pose"][:3] for i, _ in connected_arms(ids)})
         fan_out(lambda i, a: a.move_pose(cmd["pose"], cmd.get("lin_speed", 0.1)), ids)
+        commit_pending({i: cmd["pose"][:3] for i in ids})
         return "moving to pose"
     if c == "copy_joints":
         src, dst = ARMS[cmd["src"]], cmd["dst"]
-        angles = [j["pos"] for j in src.last_feedback["joints"]]
-        fan_out(lambda i, a: a.move_joints(angles, cmd.get("speed", 20)), [dst])
+        joint_targets({dst: [j["pos"] for j in src.last_feedback["joints"]]}, cmd.get("speed", 20))
         return f"{ARMS[dst].name} copying {src.name}"
+
+    # ---- waypoints / sequences ----
     if c == "waypoint_save":
         name = (cmd.get("name") or "").strip() or f"WP{len(waypoints) + 1}"
         wp = {"name": name, "joints": {}, "gripper": {}}
@@ -350,24 +584,140 @@ def handle(cmd: dict) -> str | None:
         sequencer.stop()
         fan_out(lambda i, a: a.stop(), [i for i in ARMS if ARMS[i].connected])
         return "sequence stopped"
+
+    # ---- recording ----
     if c == "record_start":
-        f = recorder.start()
-        log(f"Recording to {f}")
+        log(f"Recording to {recorder.start()}")
         return None
     if c == "record_stop":
         recorder.stop()
         log(f"Recording stopped ({recorder.rows} rows)")
         return None
+
+    # ---- live camera ----
+    if c == "twin_start":
+        twin.start()
+        return "MuJoCo twin starting"
+    if c == "twin_stop":
+        twin.stop()
+        return "MuJoCo twin stopped"
+    if c == "goal":
+        global goal
+        if cmd.get("clear"):
+            goal = None
+            return None
+        xyz = [float(v) for v in cmd["xyz"]]
+        if len(xyz) != 3:
+            raise ValueError("goal needs x, y, z")
+        goal = arbitrate(xyz)
+        return f"goal [{', '.join(f'{v:.2f}' for v in xyz)}] → {('Arm ' + goal['winner']) if goal['winner'] else 'no arm'}: {goal['reason']}"
+    if c == "camera_start":
+        camera.start()
+        return "camera service starting"
+    if c == "camera_stop":
+        camera.stop()
+        return "camera service stopped"
+
+    # ---- camera <-> arm calibration ----
+    if c == "calib_add":
+        slot = cmd["arm"]
+        a = ARMS[slot]
+        if not a.connected or not a.last_feedback:
+            raise RuntimeError(f"{a.name} is not connected")
+        if a.action_running or any(abs(j["vel"]) > 0.5 for j in a.last_feedback["joints"]):
+            raise RuntimeError(f"{a.name} is moving — wait until it stops, then click")
+        u, v = float(cmd["u"]), float(cmd["v"])
+        d = camera.get(f"/depth?u={u:.1f}&v={v:.1f}", timeout=1.0)
+        if not d or not d.get("ok"):
+            raise RuntimeError((d or {}).get("error", "camera not running"))
+        point = cmd.get("point", "tool")
+        if point not in kinematics.LANDMARKS:
+            raise ValueError(f"unknown calibration landmark {point}")
+        base_xyz = kinematics.landmark([j["pos"] for j in a.last_feedback["joints"]], point)
+        calib_pairs[slot].append({"cam": d["xyz_cam"], "base": base_xyz, "uv": [u, v], "point": point,
+                                  "t": time.time()})
+        return f"calibration point {len(calib_pairs[slot])} for {a.name} ({point}): depth {d['z']:.3f} m"
+    if c == "calib_undo":
+        if calib_pairs[cmd["arm"]]:
+            calib_pairs[cmd["arm"]].pop()
+        return None
+    if c == "calib_clear":
+        for k in ([cmd["arm"]] if cmd.get("arm") else list(calib_pairs)):
+            calib_pairs[k].clear()
+        return "calibration points cleared"
+    if c == "calib_solve":
+        global calib_result
+        res = calibmod.solve(calib_pairs, {k: base_pose(k) for k in ARMS})
+        calib_result = {k: v for k, v in res.items() if k != "T_world_cam"}
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        cam = registry.camera()
+        if cam:
+            registry.set_entry_fields(cam["sensor_id"], {
+                "T_world_cam": res["T_world_cam"],
+                "base_pose": res["camera"]["position"] + [res["camera"]["yaw_deg"]],
+                "base_pose_source": f"camera calibration {stamp}",
+                "calibration": {"mode": res["mode"], "camera": res["camera"], "arms": res["arms"], "at": stamp},
+            })
+        for slot, r in res["arms"].items():
+            rob = registry.robot_for_slot(slot)
+            if rob:
+                registry.set_entry_fields(rob["robot_id"], {
+                    "base_pose": r["base_pose"],
+                    "base_pose_source": f"camera calibration {stamp} (rms {r['rms_m'] * 1000:.0f} mm, n={r['n']})",
+                    "base_tilt_deg": r["tilt_deg"],
+                })
+        bump_registry()
+        summary = ", ".join(f"Arm {k}: rms {v['rms_m'] * 1000:.0f} mm (n={v['n']})" for k, v in res["arms"].items())
+        return f"calibrated — {summary}" + ("" if cam else " (register the camera to store the result)")
+
+    # ---- Step 1: discover & register ----
+    if c == "discover":
+        if registry.discovering:
+            raise RuntimeError("discovery already running")
+        log("Discovery started (Kortex scan + depth cameras)")
+        bump_registry()
+        try:
+            d = registry.discover({i: a.ip for i, a in ARMS.items()}, scan=cmd.get("scan", True))
+        finally:
+            bump_registry()
+        for e in d["errors"]:
+            log(e, "error")
+        return f"discovered {len(d['robots'])} robot(s), {len(d['sensors'])} sensor(s)"
+    if c == "register":
+        done = registry.register(cmd.get("ids"))
+        bump_registry()
+        return f"registered {', '.join(done) or 'nothing'}"
+    if c == "unregister":
+        registry.unregister(cmd["id"])
+        bump_registry()
+        return f"unregistered {cmd['id']}"
+    if c == "set_pose":
+        registry.set_pose(cmd["id"], cmd["pose"])
+        bump_registry()
+        return f"{cmd['id']} base pose set to {cmd['pose']}"
+    if c == "set_limits":
+        registry.set_limits(cmd["id"], cmd["limits"])
+        bump_registry()
+        return f"{cmd['id']} limits updated"
+    if c == "registry_to_alloy":
+        if not registry.data["robots"] and not registry.data["sensors"]:
+            raise RuntimeError("registry is empty — discover and register first")
+        p = subprocess.run([NARP_PY, "-m", "narp.alloy_registry"], cwd=ROOT, capture_output=True,
+                           text=True, timeout=120)
+        if p.returncode != 0:
+            raise RuntimeError((p.stderr or p.stdout).strip().splitlines()[-1])
+        return f"registry uploaded to Alloy: {json.loads(p.stdout.strip().splitlines()[-1])['path']}"
     raise ValueError(f"unknown command {c}")
 
 
-QUIET = {"jog_twist", "jog_joint", "gripper", "stop"}
+QUIET = {"gripper", "stop", "step_pose", "step_joint"}
 
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket) -> None:
     await ws.accept()
     clients.add(ws)
+    await ws.send_text(json.dumps(registry_msg()))
     await ws.send_text(json.dumps(snapshot()))
     try:
         while True:
@@ -383,7 +733,6 @@ async def ws_endpoint(ws: WebSocket) -> None:
         pass
     finally:
         clients.discard(ws)
-        # Safety: a client that drops mid-jog stops its arms via the jog watchdog.
 
 
 @app.get("/")

@@ -1,3 +1,6 @@
 waypoints.json
 recordings/
 __pycache__/
+registry.json
+camera.log
+twin.log
